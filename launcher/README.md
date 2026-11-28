@@ -66,6 +66,15 @@ Drive profiles are reversible environment presets:
 
 The launcher does not edit runtime binaries, game files, the pagefile, or your save sources. It only copies selected saves into the configured runtime data directory after confirmation.
 
+## What to send after a test
+
+After a run, click **OPEN LOG FOLDER** and send the newest:
+
+- `run-YYYYMMDD-HHMMSS.log` — the main test log. It contains the launch settings plus the runtime's stdout/stderr.
+- `warm-YYYYMMDD-HHMMSS.log` — only if you used the Preload option.
+
+Please do not send game executables, save files, dumps, or the entire cache. The `.log` file is enough to diagnose most startup and rendering failures.
+
 ## Persisted settings
 
 Selections and paths are saved to `launcher-config.json` next to the script. Delete that file to return to the built-in defaults.

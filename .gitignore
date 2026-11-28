@@ -76,22 +76,3 @@
 *.swp
 Thumbs.db
 .DS_Store
-
-# Local launcher artwork and screenshots
-*.png
-*.jpg
-*.jpeg
-*.webp
-*.svg
-*.ico
-*.gif
-*.bmp
-*.tif
-*.tiff
-*.avif
-*.psd
-/docs/screenshots/
-/umbra_launcher/a/
-
-/umbra_launcher/artwork.png
-!/umbra_launcher/logo.png

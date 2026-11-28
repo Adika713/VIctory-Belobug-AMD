@@ -1,4 +1,3 @@
-# UMBRA_SHADER_COMPILER_V01
 [package]
 name = "victory"
 description = "Command-line front end: inspect, census, convert, run."
@@ -13,9 +12,9 @@ victory-core.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
 victory-hle.workspace = true
-victory-gpu.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
+victory-formats.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true

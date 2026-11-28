@@ -1,9 +1,43 @@
-// UMBRA_SHADER_COMPILER_V01
 use std::path::Path;
 
 use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
+
+#[cfg(windows)]
+#[path = "native_1440p.rs"]
+mod native_1440p;
+
+#[cfg(any(windows, test))]
+const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
+
+#[cfg(any(windows, test))]
+fn skip_cpu_check(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[cfg(any(windows, test))]
+fn check_cpu_features_with(has_avx2: bool, skip_env: Option<&str>) -> Result<()> {
+    if has_avx2 || skip_cpu_check(skip_env) {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "this CPU does not support AVX2, which Xbox Series titles require; \
+         set {SKIP_CPU_CHECK_ENV}=1 to bypass this check (for example under CPU emulation such as Intel SDE)"
+    );
+}
+
+/// Pre-flight check before executing title code: Xbox Series binaries are
+/// compiled for Zen 2 and require AVX2.
+#[cfg(windows)]
+fn check_cpu_features() -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let has_avx2 = true;
+    let skip = std::env::var(SKIP_CPU_CHECK_ENV).ok();
+    check_cpu_features_with(has_avx2, skip.as_deref())
+}
 
 #[cfg(windows)]
 pub fn run(
@@ -17,26 +51,101 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    if execute {
+        check_cpu_features()?;
+    }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
-    let prepared = victory_loader::prepare(&original)?;
+    let mut prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
     match victory_game::identify(&hash) {
         Some(build) => println!("build          {} ({hash})", build.label),
         None => println!("build          unknown ({hash})"),
     }
 
-    let images = cfg.cache_subdir("images")?;
-    if std::env::var_os("UMBRA_SHADER_CACHE").is_none_or(|v| v != "0") {
-        victory_hle::modules::d3d12x::use_shader_cache(crate::umbra_warm::shader_dir(exe)?);
+    // UMBRA FOXHOUND v10. Keep the regular launcher/run command and input.
+    // Only explicit requests activate the external SDK or the alternative display path.
+    let native_1440 = execute && std::env::var_os("VICTORY_NATIVE_1440P").is_some_and(|v| v == "1");
+    let mut asked = victory_hle::streamline::Asked::from_env().map_err(anyhow::Error::msg)?;
+    asked.series_s = matches!(console, Console::SeriesS);
+    let requested = execute && (asked.any() || asked.fsr_framegen);
+    if requested && asked.fsr_framegen && !asked.series_s && !asked.dlss {
+        // Preserve the original output/upscaler path. No forced native sizing.
+        let window_1080 = std::env::var("VICTORY_RENDER_SCALE").as_deref() == Ok("0.5")
+            && std::env::var("VICTORY_WINDOW_MAX").as_deref() == Ok("1920x1080");
+        let original_4k = std::env::var("VICTORY_RENDER_SCALE").as_deref() == Ok("off")
+            && std::env::var("VICTORY_WINDOW_MAX").as_deref() == Ok("3840x2160");
+        anyhow::ensure!(std::env::var_os("UMBRA_FSR_SERIES_X").is_some_and(|v| v == "1")
+            && !native_1440 && !asked.framegen
+            && std::env::var("VICTORY_OUTPUT").as_deref() == Ok("off")
+            && (window_1080 || original_4k),
+            "Experimental Series X FSR requires original 4K output or the 1080p window profile, no DLSS");
+        println!("UMBRA_FSR_X_V13: experimental Series X AMD FG; original output; 4K window={original_4k}");
     }
+    let amd_host = requested && asked.fsr_framegen && !asked.series_s && !asked.dlss;
+    if amd_host {
+        // Parallel list translation with an ordered, result-bearing SDK call.
+        // Keep the previously working serial path as an explicit fallback.
+        let serial = std::env::var_os("UMBRA_FSR_SYNC_RECORDING").is_some_and(|v| v == "1");
+        unsafe { std::env::set_var("VICTORY_THIN", if serial { "0" } else { "1" });
+                 std::env::set_var("VICTORY_ASYNC_SUBMIT", "1"); }
+        println!("UMBRA_FSR_X_V13_2: recording mode={}", if serial { "serial fallback" } else { "parallel ordered SDK rendezvous" });
+    }
+    let available = if requested { victory_hle::streamline::init(&asked) } else { Default::default() };
+    if amd_host {
+        anyhow::ensure!(available.fsr_framegen, "AMD FG provider unavailable; no display changes made");
+        victory_hle::streamline::host_fsr::use_host_dir(Some(&asked.fidelityfx_dir));
+        anyhow::ensure!(victory_hle::streamline::host_fsr::serving(),
+            "AMD host FSR 4 upscaler unavailable; install the signed upscaler DLL");
+        println!("UMBRA_FSR_X_V13_2: AMD host FSR 4 + automatic FG");
+    }
+    // FSR 3 alone interpolates the native Series S upscaler's output.
+    // It consumes the observed depth/motion vectors, not a DLAA-sized scene.
+    // Do not run the external upscaler's sizing edits for AMD FG alone.
+    let external_upscaler = available.dlss || available.framegen || amd_host;
+    if available.fsr_framegen && !external_upscaler {
+        println!("UMBRA_FSR_V10_3: frame generation only; original console upscaler and sizing preserved");
+    }
+    for line in victory_hle::streamline::notice_at_start() { println!("frame gen      {line}"); }
+    let alternative_display = native_1440 || external_upscaler;
+    let images = if alternative_display {
+        // Never apply the old mapped scale/scanout patch over these edits.
+        if native_1440 {
+            anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs Series X");
+            native_1440p::prepare(&mut prepared, false)?;
+        }
+        if external_upscaler {
+            let mode = if amd_host {
+                if std::env::var("VICTORY_WINDOW_MAX").as_deref() == Ok("1920x1080") {
+                    victory_hle::streamline::Mode::Performance
+                } else { victory_hle::streamline::Mode::Quality }
+            } else { asked.mode };
+            native_1440p::prepare_upscaler(&mut prepared, mode)?;
+        }
+        if native_1440 {
+            // SAFETY: startup, before the title and display-mode readers run.
+            unsafe { std::env::set_var("VICTORY_DISPLAY_MODE", "2560x1440") };
+        }
+        let profile = if native_1440 { "1440p" } else { "console-output" };
+        let mode = if amd_host {
+            if std::env::var("VICTORY_WINDOW_MAX").as_deref() == Ok("1920x1080") { "amd-fsr-performance" }
+            else { "amd-fsr-quality" }
+        } else if external_upscaler { asked.mode.name() } else { "native" };
+        println!("UMBRA_FOXHOUND_V10: display {profile}, mode {mode}, FSR3={}, DLSS={}", available.fsr_framegen, available.dlss);
+        cfg.cache_subdir(&format!("images/umbra-foxhound-{profile}-{mode}"))?
+    } else {
+        println!("UMBRA_FOXHOUND_V10: original output path; external upscaler off; FSR3={}", available.fsr_framegen);
+        cfg.cache_subdir("images")?
+    };
+    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
     // whole run (two blocks of 114.7 MB each for the title, in
     // physical memory: run 65's memory map).
+    let image_name = prepared.file_name();
     drop(prepared);
     drop(original);
     victory_hle::runtime::set_main_image(image.base());
@@ -79,6 +188,32 @@ pub fn run(
         println!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
     }
+    let imported: Vec<&str> = image
+        .info()
+        .imports
+        .iter()
+        .map(|m| m.dll.as_str())
+        .collect();
+    let mapped: Vec<&str> = dlls.iter().map(|(name, _)| name.as_str()).collect();
+    let absent = absent_title_dlls(&imported, &mapped, &wanted);
+    if !absent.is_empty() {
+        let message = format!(
+            "{} not in {}, and neither the host nor VIctory provides {}: the package is \
+             incomplete; copy every file of the package next to the executable",
+            absent.join(", "),
+            title_dir.display(),
+            if absent.len() == 1 { "it" } else { "them" },
+        );
+        println!("missing dlls   {message}");
+        // None of their imports can be bound, so the title stops at its first
+        // call into one (Grand Theft Auto VI 1.0.2.1 at +0x2237178 during
+        // System Init, #930) with nothing saying why. Stubs only if asked for.
+        if execute && matches!(unimplemented, Unimplemented::Trap) {
+            anyhow::bail!(
+                "the title's own DLLs are missing: {message} (`--unimplemented zero` runs it anyway)"
+            );
+        }
+    }
 
     let policy = match unimplemented {
         Unimplemented::Trap => UnimplementedPolicy::Trap,
@@ -104,7 +239,37 @@ pub fn run(
         show(name, dll.bind_imports(&with_dlls, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    let interposed = victory_hle::modules::fidelityfx::Interpose { inner: &with_dlls };
+    show(&exe_name, image.bind_imports(&interposed, policy)?);
+    if execute {
+        let size = image.info().size_of_image as usize;
+        let unified_actions = std::env::var_os("UMBRA_INPUT_UNIFIED").is_some_and(|v| v == "1");
+        if std::env::var_os("UMBRA_INPUT_MODE").is_some_and(|v| v == "real") || unified_actions {
+            if unified_actions {
+                println!("UMBRA_INPUT_V051: context-sensitive native actions + fixed Raw Input profile");
+            }
+            anyhow::ensure!(hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+                "UMBRA_REAL_INPUT: unsupported title build; real input test cancelled");
+            // SAFETY: exact original build, mapped image, before title execution.
+            unsafe { victory_loader::native_input::install(image.base(), size)? };
+        }
+        // SAFETY: the image stays mapped, and nothing of it has run yet.
+        unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        if hash.as_str() == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93" {
+            // SAFETY: exact known build, mapped image, not executing yet.
+            if matches!(console, Console::SeriesS) {
+                anyhow::ensure!(std::env::var("VICTORY_OUTPUT").as_deref() != Ok("3840x2160"),
+                    "UMBRA: 4K output selection requires Series X");
+                anyhow::ensure!(std::env::var("VICTORY_RENDER_SCALE").map_or(true, |v| v == "off"),
+                    "UMBRA: custom render scale requires Series X");
+            }
+            if !alternative_display {
+                unsafe { victory_loader::resolution::apply_asked(image.base(), size)? };
+            }
+        } else if std::env::var_os("VICTORY_OUTPUT").is_some() || std::env::var_os("VICTORY_RENDER_SCALE").is_some() {
+            eprintln!("UMBRA_OUTPUT / UMBRA_RENDER_SCALE not applied: unknown title build; original settings unchanged");
+        }
+    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -139,8 +304,10 @@ pub fn run(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn diagnostics(image: &victory_loader::LoadedImage, cfg: &victory_core::Config) {
     victory_loader::dump_stacks_on_schedule();
+    victory_loader::profile_on_schedule(victory_hle::frame_phase);
     victory_hle::modules::audio::capture::start();
     watch(image.base(), image.info().size_of_image as usize);
+    poke(image.base(), image.info().size_of_image as usize);
     // Debugging aid: `VICTORY_CRASH_SAVE=<rva>:<len>,...` (hex) writes those
     // title ranges to `crash-<rva>.bin` in the cache dir on a crash.
     let size = image.info().size_of_image as usize;
@@ -188,10 +355,57 @@ fn watch(base: usize, size: usize) {
     });
 }
 
+/// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
+/// each title+rva twice a second. A title that ends itself when its main
+/// loop has not ticked for a while (Grand Theft Auto VI: 30 s) runs on
+/// through slower frames with its tick flag poked. The address must be
+/// writable title data.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn poke(base: usize, size: usize) {
+    let Ok(list) = std::env::var("VICTORY_POKE") else {
+        return;
+    };
+    let hex = |s: &str| usize::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok();
+    let pokes: Vec<(usize, u8)> = list
+        .split(',')
+        .filter_map(|p| p.split_once(':'))
+        .filter_map(|(rva, byte)| Some((hex(rva)?, u8::try_from(hex(byte)?).ok()?)))
+        .filter(|&(rva, _)| rva < size)
+        .collect();
+    std::thread::spawn(move || {
+        loop {
+            for &(rva, byte) in &pokes {
+                // SAFETY: a byte inside the mapped image, checked above.
+                unsafe { ((base + rva) as *mut u8).write_volatile(byte) };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
+}
+
 /// DLLs the host or our runtime provide are never taken from the title.
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
+}
+
+/// The DLLs among `imported` (the main image's static imports) that must
+/// come from the title's folder (`wanted`) but were not mapped from it:
+/// none of their imports can be bound. Each named once, case ignored.
+#[cfg(any(windows, test))]
+fn absent_title_dlls(
+    imported: &[&str],
+    mapped: &[&str],
+    wanted: &dyn Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut absent: Vec<String> = Vec::new();
+    for &dll in imported {
+        let known = |list: &[&str]| list.iter().any(|m| m.eq_ignore_ascii_case(dll));
+        if wanted(dll) && !known(mapped) && !absent.iter().any(|a| a.eq_ignore_ascii_case(dll)) {
+            absent.push(dll.to_owned());
+        }
+    }
+    absent
 }
 
 /// Title DLLs the title loads itself (`LoadLibrary`) that nothing imports,
@@ -318,6 +532,42 @@ impl LoaderLock {
     }
 }
 
+#[cfg(test)]
+mod absent_tests {
+    use super::absent_title_dlls;
+
+    #[test]
+    fn title_dlls_missing_from_the_folder_are_named_once() {
+        // The host provides kernel32, our runtime d3d12_xs; the rest are the
+        // title's own (#930: the four DLLs beside the executable missing).
+        let wanted = |dll: &str| {
+            !["KERNEL32.dll", "d3d12_xs.dll"]
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(dll))
+        };
+        let imported = [
+            "KERNEL32.dll",
+            "d3d12_xs.dll",
+            "XboxBvhBuilder.dll",
+            "MSVCP140.dll",
+            "Bink2Scarlett.dll",
+            "xboxbvhbuilder.dll",
+        ];
+        let mapped = ["msvcp140.dll"];
+        assert_eq!(
+            absent_title_dlls(&imported, &mapped, &wanted),
+            ["XboxBvhBuilder.dll", "Bink2Scarlett.dll"]
+        );
+    }
+
+    #[test]
+    fn a_complete_package_has_nothing_absent() {
+        let wanted = |dll: &str| dll.starts_with("Title");
+        assert!(absent_title_dlls(&["Title.dll", "Host.dll"], &["TITLE.DLL"], &wanted).is_empty());
+        assert!(absent_title_dlls(&[], &[], &wanted).is_empty());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use std::sync::{Arc, Mutex};
@@ -338,6 +588,45 @@ mod tests {
         });
         other.join().unwrap();
         assert_eq!(*order.lock().unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn cpu_feature_check_matches_host() {
+        let skip = std::env::var(super::SKIP_CPU_CHECK_ENV).ok();
+        #[cfg(target_arch = "x86_64")]
+        let expected_ok =
+            std::arch::is_x86_feature_detected!("avx2") || skip.as_deref() == Some("1");
+        #[cfg(not(target_arch = "x86_64"))]
+        let expected_ok = true;
+        assert_eq!(super::check_cpu_features().is_ok(), expected_ok);
+    }
+}
+
+#[cfg(test)]
+mod cpu_check_tests {
+    use super::{SKIP_CPU_CHECK_ENV, check_cpu_features_with};
+
+    #[test]
+    fn avx2_present_passes() {
+        assert!(check_cpu_features_with(true, None).is_ok());
+        assert!(check_cpu_features_with(true, Some("0")).is_ok());
+        assert!(check_cpu_features_with(true, Some("1")).is_ok());
+    }
+
+    #[test]
+    fn avx2_missing_fails_with_clear_error() {
+        for skip in [None, Some(""), Some("0"), Some("true")] {
+            let err = check_cpu_features_with(false, skip).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("AVX2"), "unexpected error: {msg}");
+            assert!(msg.contains("Xbox Series"), "unexpected error: {msg}");
+            assert!(msg.contains(SKIP_CPU_CHECK_ENV), "unexpected error: {msg}");
+        }
+    }
+
+    #[test]
+    fn skip_env_var_bypasses_missing_avx2() {
+        assert!(check_cpu_features_with(false, Some("1")).is_ok());
     }
 }
 

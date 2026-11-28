@@ -1,8 +1,5 @@
-//! `gameinput.dll`: input devices from the host. Gamepads come from XInput
-//! (host slots 0-3); while none is connected, the keyboard drives one
-//! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
-//! too. A poll thread turns host state into readings (a new one per change)
-//! and runs device callbacks on connect and disconnect.
+//! GameInput emulation using XInput and a configurable keyboard/mouse stand-in pad.
+//! A poll thread publishes readings and connection events independently of rendering.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -13,7 +10,12 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+
+#[cfg(windows)]
+mod controls;
+#[cfg(windows)]
+pub(crate) mod raw;
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -58,7 +60,7 @@ const KEYBOARD: usize = PADS + 1;
 const DEVICES: usize = PADS + 2;
 
 /// Readings kept per device for next/previous lookups.
-const HISTORY: usize = 32;
+const HISTORY: usize = 256;
 const POLL: Duration = Duration::from_millis(8);
 
 /// The keyboard's stand-in gamepad (virtual key, button); README lists it.
@@ -111,8 +113,19 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    fn input(&mut self) -> Input {
+        let keys = self.keys();
+        let pad = fallback(&keys);
+        Input { keys: keys.into(), pad, native: false }
+    }
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+}
+
+struct Input {
+    keys: Arc<[KeyState]>,
+    pad: PadState,
+    native: bool,
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -135,6 +148,104 @@ fn fallback(keys: &[KeyState]) -> PadState {
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
     }
+}
+
+// Optional split of horizontal movement from keyboard input. Derive the pad
+// before removing A/D, so the controller continues to receive held axes.
+fn hybrid_axis_input(mut keys: Vec<KeyState>, isolate_ad: bool) -> Input {
+    let source = fallback(&keys);
+    let pad = PadState { left_x: source.left_x, left_y: source.left_y,
+        ..PadState::default() };
+    if isolate_ad {
+        keys.retain(|key| !matches!(key.virtual_key, b'A' | b'D'));
+    }
+    Input { keys: keys.into(), pad, native: false }
+}
+
+// Experimental: repeat only held synthetic stick samples, and one neutral
+// sample after release. Keyboard history and non-experimental modes are unchanged.
+const AXIS_REFRESH_US: u64 = 16_000;
+fn axis_active(pad: &PadState) -> bool {
+    pad.left_x != 0.0 || pad.left_y != 0.0
+}
+fn axis_refresh_due(pad: &PadState, previous: Option<&PadState>, age: u64) -> bool {
+    age >= AXIS_REFRESH_US && (axis_active(pad) || previous.is_some_and(axis_active))
+}
+fn axis_refresh_enabled() -> bool {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("UMBRA_INPUT_MODE").is_some_and(|v| v == "real")
+            && std::env::var_os("UMBRA_AXIS_TEST").is_some_and(|v| v == "1")
+            && std::env::var_os("UMBRA_AXIS_REFRESH").is_some_and(|v| v == "1")
+    });
+    *ENABLED
+}
+
+// Opt-in, bounded diagnostic of the synthetic left-stick data path.
+fn trace_left_axis(stage: &'static str, state: &PadState, published: bool, sequence: u64) {
+    static ENABLED: LazyLock<bool> = LazyLock::new(|| {
+        std::env::var_os("UMBRA_INPUT_MODE").is_some_and(|v| v == "real")
+            && std::env::var_os("UMBRA_AXIS_TEST").is_some_and(|v| v == "1")
+    });
+    static PUB_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static READ_LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+    static PUB_COUNT: AtomicU32 = AtomicU32::new(0);
+    static READ_COUNT: AtomicU32 = AtomicU32::new(0);
+    if !*ENABLED { return; }
+    let (last, count) = if published {
+        (&PUB_LAST, &PUB_COUNT)
+    } else {
+        (&READ_LAST, &READ_COUNT)
+    };
+    let packed = (u64::from(state.left_x.to_bits()) << 32) | u64::from(state.left_y.to_bits());
+    if last.swap(packed, Ordering::Relaxed) == packed { return; }
+    let sample = count.fetch_add(1, Ordering::Relaxed);
+    if sample < 128 {
+        tracing::info!("UMBRA_AXIS_TRACE: stage={} lx={} ly={} sample={} sequence={}", stage, state.left_x, state.left_y, sample + 1, sequence);
+    } else if sample == 128 {
+        tracing::info!("UMBRA_AXIS_TRACE: stage={} sample limit reached", stage);
+    }
+}
+
+fn trace_axis_path(stage: &'static str, reading: Option<&Ref>) {
+    if !axis_refresh_enabled() { return; }
+    let Some(reading) = reading else { return; };
+    let Value::Pad(pad) = &reading.value else { return; };
+    static CURRENT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static PREVIOUS: AtomicU64 = AtomicU64::new(u64::MAX);
+    static NEXT: AtomicU64 = AtomicU64::new(u64::MAX);
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let last = match stage { "CURRENT" => &CURRENT, "PREVIOUS" => &PREVIOUS, _ => &NEXT };
+    let packed = (u64::from(pad.left_x.to_bits()) << 32) | u64::from(pad.left_y.to_bits());
+    if last.swap(packed, Ordering::Relaxed) == packed { return; }
+    if COUNT.fetch_add(1, Ordering::Relaxed) < 256 {
+        tracing::info!("UMBRA_AXIS_PATH: stage={} lx={} ly={} sequence={} age_us={}", stage, pad.left_x, pad.left_y, reading.sequence, now().saturating_sub(reading.timestamp));
+    }
+}
+
+/// Two pads as one: buttons of both, and of each axis and trigger the one
+/// pushed further.
+fn merged(a: PadState, b: PadState) -> PadState {
+    let further = |x: f32, y: f32| if y.abs() > x.abs() { y } else { x };
+    PadState {
+        buttons: a.buttons | b.buttons,
+        left_trigger: further(a.left_trigger, b.left_trigger),
+        right_trigger: further(a.right_trigger, b.right_trigger),
+        left_x: further(a.left_x, b.left_x),
+        left_y: further(a.left_y, b.left_y),
+        right_x: further(a.right_x, b.right_x),
+        right_y: further(a.right_y, b.right_y),
+    }
+}
+
+/// Whether the title sees one pad that is always there, fed by the keyboard
+/// and by every host pad (on by default; `VICTORY_ONE_PAD=0` shows each host
+/// pad as a device of its own, and the stand-in only while there is none).
+/// The title keeps to the pad it started with: with the stand-in taken away
+/// when a pad was switched on, it showed its controller-disconnected screen
+/// until the pad was off again. It also keeps a pad the host lists twice (its
+/// own slot and a remapper's) from being two players.
+fn one_pad() -> bool {
+    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
 }
 
 #[repr(C)]
@@ -202,7 +313,7 @@ impl Device {
             root_id: id,
             supported_input: kind(index),
             // Low and high frequency.
-            rumble_motors: if index < PADS { 0x3 } else { 0 },
+            rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
             ..Default::default()
         };
         Device {
@@ -222,7 +333,7 @@ impl Device {
 #[derive(PartialEq)]
 enum Value {
     Pad(PadState),
-    Keys(Vec<KeyState>),
+    Keys(Arc<[KeyState]>),
 }
 
 #[repr(C)]
@@ -333,6 +444,8 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    /// The title sees one pad ([`one_pad`]).
+    one_pad: bool,
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -356,7 +469,7 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>) -> &'static Hub {
+    fn new(source: Box<dyn Source>, one_pad: bool) -> &'static Hub {
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
@@ -364,6 +477,7 @@ impl Hub {
             },
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
+            one_pad,
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -384,7 +498,7 @@ impl Hub {
 
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+        let hub = Hub::new(source, one_pad());
         hub.poll();
         std::thread::spawn(move || {
             loop {
@@ -401,12 +515,12 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, input) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.input())
         };
-        let events = self.state().poll(&self.devices, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, input);
         self.deliver(events);
     }
 
@@ -449,16 +563,25 @@ impl State {
     fn poll(
         &mut self,
         devices: &[Device; DEVICES],
+        one_pad: bool,
         pads: [Option<PadState>; PADS],
-        keys: Vec<KeyState>,
+        input: Input,
     ) -> Vec<Event> {
+        let Input { keys, pad: synthetic, native } = input;
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
-        let any_pad = pads.iter().any(Option::is_some);
+        if one_pad {
+            let pad = pads.into_iter().flatten().fold(synthetic, merged);
+            self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
+            self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+            return events;
+        }
+        let first_pad = pads.iter().position(Option::is_some);
         for (slot, pad) in pads.into_iter().enumerate() {
+            let pad = pad.map(|pad| if native && first_pad == Some(slot) { merged(pad, synthetic) } else { pad });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = first_pad.is_none().then_some(Value::Pad(synthetic));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -477,9 +600,31 @@ impl State {
         let slot = &mut self.slots[index];
         let was = slot.connected;
         slot.connected = value.is_some();
+        let refresh = index == FALLBACK && was && axis_refresh_enabled()
+            && value.as_ref().is_some_and(|value| {
+                let Value::Pad(pad) = value else { return false; };
+                let Some(last) = slot.history.back() else { return false; };
+                if &last.value != value { return false; }
+                let previous = slot.history.iter().rev().nth(1).and_then(|r| {
+                    match &r.value { Value::Pad(pad) => Some(pad), _ => None }
+                });
+                axis_refresh_due(pad, previous, now.saturating_sub(last.timestamp))
+            });
         if let Some(value) = value
-            && (!was || slot.history.back().is_none_or(|r| r.value != value))
+            && (refresh || !was || slot.history.back().is_none_or(|r| r.value != value))
         {
+            if index == FALLBACK {
+                if let Value::Pad(ref pad) = value {
+                    trace_left_axis("PUBLISH", pad, true, slot.sequence + 1);
+                    if refresh {
+                        static REFRESHES: AtomicU32 = AtomicU32::new(0);
+                        let count = REFRESHES.fetch_add(1, Ordering::Relaxed) + 1;
+                        if count <= 12 || count % 128 == 0 {
+                            tracing::info!("UMBRA_AXIS_REFRESH: lx={} ly={} sequence={} count={}", pad.left_x, pad.left_y, slot.sequence + 1, count);
+                        }
+                    }
+                }
+            }
             slot.sequence += 1;
             if slot.history.len() == HISTORY {
                 slot.history.pop_front();
@@ -512,7 +657,7 @@ impl State {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    Box::new(host::Host::new())
 }
 
 #[cfg(not(windows))]
@@ -618,6 +763,7 @@ extern "system" fn current_reading(
         sequence = found.map(|r| r.sequence),
         "current reading"
     );
+    trace_axis_path("CURRENT", found);
     hand(out, found)
 }
 
@@ -666,6 +812,7 @@ fn relative(
             .filter(|r| r.sequence < reference.sequence)
             .find(wanted)
     };
+    trace_axis_path(if forward { "NEXT" } else { "PREVIOUS" }, found);
     hand(out, found)
 }
 extern "system" fn next_reading(
@@ -915,7 +1062,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };
-    if device.index >= PADS {
+    let one_pad = device.hub().one_pad;
+    if device.index >= PADS && !(one_pad && device.index == FALLBACK) {
         return;
     }
     let [low, high, ..] = if params.is_null() {
@@ -925,7 +1073,17 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         unsafe { *params }
     };
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
-    lock(&device.hub().source).rumble(device.index, speed(low), speed(high));
+    let mut source = lock(&device.hub().source);
+    if one_pad {
+        // The one pad is every host pad.
+        for slot in 0..PADS {
+            if source.pad(slot).is_some() {
+                source.rumble(slot, speed(low), speed(high));
+            }
+        }
+    } else {
+        source.rumble(device.index, speed(low), speed(high));
+    }
 }
 extern "system" fn unsupported<const SLOT: usize>(_: *const c_void) -> HRESULT {
     tracing::warn!(
@@ -1015,6 +1173,7 @@ extern "system" fn key_state(this: *const Reading, count: u32, out: *mut KeyStat
 extern "system" fn gamepad_state(this: *const Reading, out: *mut PadState) -> bool {
     match &reading(this).value {
         Value::Pad(state) if !out.is_null() => {
+            trace_left_axis("READ", state, false, reading(this).sequence);
             // SAFETY: checked non-null.
             unsafe { out.write(*state) };
             true
@@ -1130,28 +1289,196 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        native: Option<Native>,
+        previous: [PadState; PADS],
+    }
+
+    struct Native {
+        profiles: [controls::Profile; 6],
+        selector: u8,
+        context: usize,
+        selector_down: bool,
+        physical: bool,
+        raw_held: [u64; 4],
+        last_glyph: (usize, usize),
+        action: usize,
+        mouse: controls::Mouse,
+        polled: Instant,
+        generation: u64,
+        held: [u64; 4],
+        keys: Arc<[KeyState]>,
+    }
+
+    // This is separate from UMBRA_NATIVE_INPUT, which selects the old
+    // Raw Input -> virtual gamepad translator.
+    fn real_keyboard() -> bool {
+        static REAL: LazyLock<bool> = LazyLock::new(||
+            std::env::var_os("UMBRA_INPUT_MODE").is_some_and(|v| v == "real"));
+        *REAL
+    }
+
+    impl Host {
+        pub(super) fn new() -> Self {
+            let mut host = Self::default();
+            if real_keyboard() {
+                if std::env::var_os("UMBRA_AXIS_TEST").is_some_and(|v| v == "1") {
+                    tracing::info!("UMBRA_REAL_INPUT: v0.4.5 hybrid axis test; isolate_ad={}; refresh={}; buttons/triggers neutral", std::env::var_os("UMBRA_AXIS_AD_ONLY").is_some_and(|v| v == "1"), axis_refresh_enabled());
+                } else {
+                    tracing::info!("UMBRA_REAL_INPUT: keyboard readings only; all pad input neutral; Raw Input translator off");
+                }
+                return host;
+            }
+            let unified = std::env::var_os("UMBRA_INPUT_UNIFIED").is_some_and(|v| v == "1");
+            if unified || std::env::var_os("UMBRA_NATIVE_INPUT").is_none_or(|value| value != "0") {
+                let mut profile = controls::Profile::load();
+                if unified { profile.capture = 0x77; }
+                if raw::start(profile.capture) {
+                    host.native = Some(Native {
+                        profiles: std::array::from_fn(|i| if unified { profile.unified() } else { profile.context(i) }),
+                        selector: if unified { 0 } else { std::env::var("UMBRA_CONTEXT_SWITCH").ok().and_then(|v| v.parse().ok()).unwrap_or(120) },
+                        context: if unified { 0 } else { std::env::var("UMBRA_CONTEXT_START").ok().and_then(|v| v.parse().ok()).filter(|v| *v < 6).unwrap_or(0) },
+                        selector_down: false, physical: false, raw_held: [0; 4], last_glyph: (0, 0), action: 0,
+                        mouse: controls::Mouse::default(), polled: Instant::now(),
+                        generation: 0, held: [0; 4], keys: Arc::from([]),
+                    });
+                    tracing::info!(capture_key = profile.capture, "UMBRA raw input enabled");
+                    if unified { tracing::info!("UMBRA_INPUT_V051: fixed controller profile; no context switch; F8 mouse capture"); }
+                } else {
+                    tracing::warn!("UMBRA raw input unavailable; using the existing keyboard source");
+                    if unified { tracing::error!("UMBRA_INPUT_V051: Raw Input unavailable; unified profile inactive"); }
+                }
+            }
+            host
+        }
+    }
+
+    impl Native {
+        fn input(&mut self) -> Input {
+            let (mut held, motion, generation, captured) = raw::sample();
+            let now = Instant::now();
+            let seconds = now.duration_since(self.polled).as_secs_f32();
+            self.polled = now;
+            if !captured || generation != self.generation {
+                self.mouse.reset();
+                self.generation = generation;
+            }
+            let i = usize::from(self.selector) / 64;
+            let bit = 1u64 << (self.selector % 64);
+            let select = self.selector != 0 && held[i] & bit != 0;
+            if select && !self.selector_down {
+                self.action = 0;
+                self.context = (self.context + 1) % self.profiles.len();
+                self.mouse.reset();
+                self.physical = false;
+            }
+            self.selector_down = select;
+            if self.selector != 0 { held[i] &= !bit; }
+            if motion != [0, 0] || held.iter().zip(self.raw_held).any(|(&n, o)| n & !o != 0) {
+                self.physical = false;
+                let p = &self.profiles[self.context];
+                let pressed = |k: u8| k != 0 && (held[k as usize / 64] & !self.raw_held[k as usize / 64]) & (1 << (k % 64)) != 0;
+                if let Some(i) = (0..24).find(|&i| pressed(p.keys[i]) || pressed(p.secondary[i])) {
+                    self.action = i + 1;
+                } else if motion != [0, 0] {
+                    self.action = 0;
+                }
+            }
+            self.raw_held = held;
+            let window = raw::glyph_window();
+            let glyph = 1 + self.context + 6 * usize::from(self.physical) + 12 * self.action;
+            if (window, glyph) != self.last_glyph && raw::publish_glyph(window, glyph) {
+                self.last_glyph = (window, glyph);
+            }
+            let profile = &self.profiles[self.context];
+            let mouse = if captured { self.mouse.sample(profile, motion, seconds) } else { [0.0; 2] };
+            #[cfg(feature = "diagnostics")]
+            for vk in scripted() {
+                held[usize::from(vk) / 64] |= 1 << (u32::from(vk) % 64);
+            }
+            // Mouse buttons and the capture toggle are not title keyboard keys.
+            let capture = profile.capture;
+            let pad = profile.pad(held, mouse);
+            held[0] &= !0x4cff;
+            held[usize::from(capture) / 64] &= !(1 << (u32::from(capture) % 64));
+            if self.held != held {
+                self.held = held;
+                self.keys = (8..255_u8).filter(|&vk| held[usize::from(vk) / 64] & (1 << (u32::from(vk) % 64)) != 0)
+                    .map(|vk| KeyState {
+                        // SAFETY: translates one virtual key to a scan code.
+                        scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+                        virtual_key: vk,
+                        ..KeyState::default()
+                    }).collect();
+            }
+            Input { keys: self.keys.clone(), pad, native: true }
+        }
     }
 
     impl Source for Host {
+        fn input(&mut self) -> Input {
+            if real_keyboard() {
+                let keys = self.keys();
+                if std::env::var_os("UMBRA_AXIS_TEST").is_some_and(|v| v == "1") {
+                    let isolate_ad = std::env::var_os("UMBRA_AXIS_AD_ONLY").is_some_and(|v| v == "1");
+                    return hybrid_axis_input(keys, isolate_ad);
+                }
+                return Input { keys: keys.into(), pad: PadState::default(), native: false };
+            }
+            if let Some(native) = &mut self.native {
+                return native.input();
+            }
+            let keys = self.keys();
+            let pad = fallback(&keys);
+            Input { keys: keys.into(), pad, native: false }
+        }
+
         fn pad(&mut self, slot: usize) -> Option<PadState> {
+            // Keep the stand-in connected but neutral even if a remapper exposes
+            // keyboard/mouse as a physical XInput device. No false-positive A.
+            if real_keyboard() {
+                return None;
+            }
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+                self.previous[slot] = PadState::default();
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return None;
             }
             self.empty_until[slot] = None;
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
+            if let Some(native) = &mut self.native {
+                let old = self.previous[slot];
+                let deliberate = |a: f32, b: f32| a.abs() > 0.23 && (a - b).abs() > 0.09;
+                if pad.buttons & !old.buttons != 0 || deliberate(pad.left_trigger, old.left_trigger)
+                    || deliberate(pad.right_trigger, old.right_trigger)
+                    || deliberate(pad.left_x, old.left_x) || deliberate(pad.left_y, old.left_y)
+                    || deliberate(pad.right_x, old.right_x) || deliberate(pad.right_y, old.right_y)
+                {
+                    native.physical = true;
+                    native.action = 0;
+                    self.previous[slot] = pad;
+                } else {
+                    self.previous[slot].buttons = pad.buttons;
+                    let prev = &mut self.previous[slot];
+                    if pad.left_trigger < 0.12 { prev.left_trigger = 0.0; }
+                    if pad.right_trigger < 0.12 { prev.right_trigger = 0.0; }
+                    if pad.left_x.abs() < 0.12 { prev.left_x = 0.0; }
+                    if pad.left_y.abs() < 0.12 { prev.left_y = 0.0; }
+                    if pad.right_x.abs() < 0.12 { prev.right_x = 0.0; }
+                    if pad.right_y.abs() < 0.12 { prev.right_y = 0.0; }
+                }
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
             #[cfg(feature = "diagnostics")]
-            if slot == 0 {
+            if slot == 0 && self.native.is_none() {
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
@@ -1163,7 +1490,7 @@ mod host {
 
         fn keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
-            let mut down = scripted();
+            let mut down = if real_keyboard() { Vec::new() } else { scripted() };
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
             if focused() {
@@ -1199,12 +1526,13 @@ mod host {
     }
 
     /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
-    /// 0.2 s that long after input starts, with or without focus. A key is a
+    /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
+    /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
     #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
-        static SCRIPT: LazyLock<(Instant, Vec<(Duration, u8)>)> = LazyLock::new(|| {
+        static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
@@ -1222,18 +1550,20 @@ mod host {
                     }
                     _ => return None,
                 };
-                Some((
-                    Duration::try_from_secs_f64(at.trim().parse().ok()?).ok()?,
-                    vk,
-                ))
+                let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
+                let (from, to) = match at.split_once('-') {
+                    Some((from, to)) => (time(from)?, time(to)?),
+                    None => (time(at)?, time(at)? + Duration::from_millis(200)),
+                };
+                Some((from, to, vk))
             });
             (Instant::now(), keys.collect())
         });
         let (start, keys) = &*SCRIPT;
         let now = start.elapsed();
         keys.iter()
-            .filter(|&&(at, _)| (at..at + Duration::from_millis(200)).contains(&now))
-            .map(|&(_, vk)| vk)
+            .filter(|&&(from, to, _)| (from..to).contains(&now))
+            .map(|&(_, _, vk)| vk)
             .collect()
     }
 
@@ -1302,8 +1632,12 @@ mod tests {
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {
+        fake_with(false)
+    }
+
+    fn fake_with(one_pad: bool) -> (&'static Hub, Arc<Mutex<FakeHost>>) {
         let host = Arc::new(Mutex::new(FakeHost::default()));
-        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))));
+        let hub = Hub::new(Box::new(Fake(Arc::clone(&host))), one_pad);
         hub.poll();
         (hub, host)
     }
@@ -1488,6 +1822,38 @@ mod tests {
     }
 
     #[test]
+    fn axis_refresh_held_and_release_only() {
+        let neutral = PadState::default();
+        let held = PadState { left_x: -1.0, ..neutral };
+        assert!(!axis_refresh_due(&held, Some(&neutral), 15_999));
+        assert!(axis_refresh_due(&held, Some(&held), 16_000));
+        assert!(axis_refresh_due(&neutral, Some(&held), 16_000));
+        assert!(!axis_refresh_due(&neutral, Some(&neutral), 32_000));
+        assert!(!axis_refresh_due(&neutral, None, 32_000));
+    }
+
+    #[test]
+    fn hybrid_ad_isolation_preserves_other_keys_and_axes() {
+        let keys = vec![key(b'A'), key(b'W'), key(b'F'), key(0x0D), key(0x1B)];
+        let input = hybrid_axis_input(keys.clone(), true);
+        assert_eq!(input.pad.left_x, -1.0);
+        assert_eq!(input.pad.left_y, 1.0);
+        assert_eq!(input.pad.buttons, 0);
+        assert_eq!(input.pad.left_trigger, 0.0);
+        assert_eq!(input.pad.right_trigger, 0.0);
+        assert_eq!(&*input.keys, &keys[1..]);
+        let control = hybrid_axis_input(keys.clone(), false);
+        assert_eq!(&*control.keys, &keys[..]);
+        assert_eq!(control.pad, input.pad);
+        let right = hybrid_axis_input(vec![key(b'D')], true);
+        assert_eq!(right.pad.left_x, 1.0);
+        assert!(right.keys.is_empty());
+        let opposed = hybrid_axis_input(vec![key(b'A'), key(b'D')], true);
+        assert_eq!(opposed.pad.left_x, 0.0);
+        assert_eq!(hybrid_axis_input(vec![], true).pad, PadState::default());
+    }
+
+    #[test]
     fn keys_feed_the_keyboard_and_the_stand_in_pad() {
         let (hub, host) = fake();
         let log = Log::default();
@@ -1521,6 +1887,37 @@ mod tests {
         release(r);
         // A keyboard reading is no gamepad reading.
         assert_eq!(current(hub, GAMEPAD_KIND, KEYBOARD), Err(READING_NOT_FOUND));
+    }
+
+    #[test]
+    fn a_host_pad_feeds_the_one_pad_which_never_goes() {
+        let (hub, host) = fake_with(true);
+        let log = Log::default();
+        register(hub, GAMEPAD_KIND, 2, &log);
+        assert_eq!(*log.lock().unwrap(), [(FALLBACK, STATUS_CONNECTED, 0)]);
+        let pad = |hub: &Hub| match &hub.state().slots[FALLBACK].history.back().unwrap().value {
+            Value::Pad(p) => *p,
+            Value::Keys(_) => unreachable!(),
+        };
+        host.lock().unwrap().keys = vec![key(b'D')];
+        hub.poll();
+        assert_eq!(pad(hub).left_x, 1.0);
+        // A pad is switched on, in any slot: its input arrives, beside the
+        // keyboard's, and no device comes or goes.
+        host.lock().unwrap().pads[2] = Some(PadState { buttons: A, left_y: -0.5, ..Default::default() });
+        hub.poll();
+        let p = pad(hub);
+        assert_eq!((p.buttons, p.left_x, p.left_y), (A, 1.0, -0.5));
+        let device: *const Device = &hub.devices[FALLBACK];
+        set_rumble(device, &[1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(host.lock().unwrap().rumble, [(2, u16::MAX, 0)]);
+        // And off again.
+        host.lock().unwrap().pads[2] = None;
+        host.lock().unwrap().keys.clear();
+        hub.poll();
+        assert_eq!(pad(hub), PadState::default());
+        assert_eq!(log.lock().unwrap().len(), 1);
+        assert!(!hub.state().slots[2].connected);
     }
 
     #[test]

@@ -1,45 +1,62 @@
 # UMBRA
 
-UMBRA is a Windows compatibility layer based on [VIctory](https://github.com/Marvisak/VIctory). To run it, supply your own Xbox Series game files.
+UMBRA is a Windows x64 compatibility layer for Xbox Series titles, based on VIctory. Development focuses on **AMD Radeon performance and rendering correctness**. This branch also contains experimental NVIDIA integration. Build the runtime locally and supply your own game files.
 
-## Performance on the UMBRA test PC
+## Measured on AMD Radeon
 
-Measured on 26 November 2026 with the local `codex/umbra-context-glyphs` development build. The public `main` branch contains an earlier source snapshot.
+AMD Ryzen 5 5600X (6 cores, 12 threads), Radeon RX 9060 XT (driver 32.0.31044.16), 32 GiB RAM, Windows 11 Pro. These development-run samples come from local logs on 27 November 2026.
 
-| Component | Test system |
-|---|---|
-| CPU | AMD Ryzen 5 5600X, 6 cores / 12 threads |
-| GPU | AMD Radeon RX 9060 XT, Windows driver 32.0.31044.16 |
-| Memory | 32 GiB installed, 2 × 16 GiB at 3600 MT/s |
-| OS | Windows 11 Pro, build 26300 |
+| Run and scene | Observed FPS | Frame time |
+| --- | ---: | ---: |
+| RT on, light intro/loading frames | 30.0 | 33.3–33.4 ms |
+| RT on, first heavy transition samples | 0.7–4.8 | 207–1,340 ms |
+| RT on, seven successive 3D intervals after the initial stalls | 10.4–14.7 | 68–96 ms |
+| Earlier RT-off 3D intervals at roughly 1,300–2,100 draws per frame | 13.6–16.6 | 60–73 ms |
 
-| Scene | Observed performance |
-|---|---|
-| Boat, camera stationary | About 15–17 FPS. One HUD reading showed 16.0 FPS, 64.4 ms/frame and 4,282 draws/frame. |
-| Prison gameplay | About 12.5–13.8 FPS in the sampled section. |
-| Cinematic | About 6–7 FPS observed by the player. |
-| Brief gameplay peaks | The player saw 18–19 FPS. |
-| Intro and transition into a heavier scene | The log showed 30 FPS at 12 draws/frame, followed by a 1.5 FPS reporting interval at 867 draws/frame. |
+These are runtime reporting intervals across different workloads and builds. A controlled RT comparison, whole-run average, 1% lows, and NVIDIA benchmarks are unavailable. The tester reported that visible flicker disappeared with RT enabled. The latest run reported all 53 acceleration-structure builder pipelines available. Heavy streaming transitions can still stall.
 
-These are scene-specific HUD readings and log intervals. A full-run average, 1% low and controlled before/after comparison are still unavailable. The boat HUD showed 99% usage on the busiest GPU engine and 30.28 of 31.89 GiB of system RAM in use. Distant foliage can disappear and reappear, textures can arrive late, and streaming transitions can still cause long stalls.
+## Build and launch
 
-The development build draws on the [VIctory Belobug AMD fork](https://github.com/Belobug/VIctory-Belobug-AMD). Its published RX 7900 XTX figures were measured on a different PC. The UMBRA measurements above are from the RX 9060 XT.
+Use Windows x64, a CPU with AVX2, a Direct3D 12 GPU with Shader Model 6.6 and mesh shaders, MSVC build tools, Rust via rustup, and Python 3 with Tk. Configure paths outside the checkout with [victory.example.toml](victory.example.toml) if needed.
 
-## Running the public snapshot
+```powershell
+git clone --branch nvidia-fork https://github.com/Alazuriel/UMBRA.git
+Set-Location UMBRA
+cargo build --locked --profile diag -p victory --features diagnostics
+if ($LASTEXITCODE -eq 0) { .\START_UMBRA.cmd }
+```
 
-Follow the [Hungarian build and launch guide](BUILD_AND_RUN_HU.txt) for the version available on this branch.
+Select your executable and console profile in the launcher. The launcher prepares or reuses the local shader cache. Controls saves keyboard and mouse profiles locally. The UMBRA HUD displays the selected bindings. Gameplay context selection is manual.
+
+## Development focus
+
+- Parallel command recording and command-list reuse.
+- Budgeted texture streaming and synchronization between uploads and descriptor visibility.
+- Reduced CPU work around GPU readback, buffer copies, and descriptor refresh.
+- Ray-tracing compatibility and AMD frame-time tuning.
+
+See [technical findings](docs/findings.md), [runtime and diagnostics](docs/README-fxceless.md), and the [asset policy](docs/asset-policy.md).
 
 ## Credits
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors is the base of everything here: the loader, the runtime
-  services, the Direct3D 12 back end and the shader recompiler. Licensed
-  GPL-3.0-or-later; so is this fork. 
-- **[XCL](https://github.com/ivall/xcl)** by ivall and its contributors
-  (GPL-2.0-only) was used as a reference for how the same title behaves under
-  another layer. Fixes inspired by it were written anew in VIctory's code.
-- This fork's changes were developed with [Claude Code](https://claude.com/claude-code).
+  contributors: the loader, the runtime services, the Direct3D 12 back end and
+  the shader recompiler.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
+  this one started from, and the people whose pull requests it carries.
+- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
+  cube gradients, sparse textures.
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
+  the ambient light idea, pipeline workers, and work by romainhedouin.
+- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
+- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
+  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
+  reads into title memory.
+- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
+- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
+  title behaves under another layer; no code of it is here.
+- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+GPL-3.0-or-later. See [LICENSE](LICENSE) and the [asset policy](docs/asset-policy.md) for the existing format-table exception.

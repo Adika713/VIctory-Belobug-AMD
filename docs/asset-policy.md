@@ -1,6 +1,6 @@
 # Asset policy (rule #1)
 
-**No original game assets are stored in this repository.** The three user-provided JPEG development screenshots listed below are a deliberate exception in this separate PRIVATE repository. Everything is
+**Nothing from the game is ever stored in this repository.** Everything is
 built on the user's machine from files the user supplies. The same applies
 to other titles used for testing, and to any other proprietary material.
 
@@ -45,7 +45,7 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 1. `.gitignore` keeps common data types out of `git status`.
 2. `cargo xtask policy` (run by the pre-commit hook; install with
    `cargo xtask install-hooks`) is an allowlist: files must have an allowed
-   type, be under 512 KiB, contain no binary data or known binary
+   type, be under 640 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
    with a reason in `xtask/src/policy.rs`.
 3. At runtime, everything that writes derived data calls
@@ -58,7 +58,3 @@ user's dump), `test_titles`, and `cache_dir` for everything derived
 A follow-up commit is not enough. Rewrite history
 (`git filter-repo --path <file> --invert-paths`), force-push, and have
 everyone re-clone.
-
-## Private snapshot exceptions (2026-11-25)
-
-Only the three user-provided development JPEG screenshots under `docs/screenshots/` are allowed. No other screenshots, games, exports, game data or assets. This is a PRIVATE snapshot and images must not be published automatically.

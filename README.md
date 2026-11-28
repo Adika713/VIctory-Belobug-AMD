@@ -39,6 +39,8 @@ See [technical findings](docs/findings.md), [runtime and diagnostics](docs/READM
 
 ## Credits
 
+- **[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** by avatarmanz: the Radeon-focused base used for this development line.
+
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
   the shader recompiler.

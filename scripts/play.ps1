@@ -25,7 +25,7 @@ $settings = @{
     # Do not skip shader-written CPU copy-backs by default, nor omit shaders.
     VICTORY_WC_NO_BACK = '0'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     VICTORY_FPS_LINE = '0'; VICTORY_PANEL = '0'
-    VICTORY_MEMORY_MAP = '0' 
+    VICTORY_MEMORY_MAP = '0'
     VICTORY_TEXTURE_STAGE_MS = '16'
     VICTORY_TEXTURE_CATCHUP = '0'
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'

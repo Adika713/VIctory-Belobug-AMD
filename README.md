@@ -15,21 +15,17 @@ AMD Ryzen 5 5600X (6 cores, 12 threads), Radeon RX 9060 XT (driver 32.0.31044.16
 
 These are runtime reporting intervals across different workloads and builds. A controlled RT comparison, whole-run average, 1% lows, and NVIDIA benchmarks are unavailable. The tester reported that visible flicker disappeared with RT enabled. The latest run reported all 53 acceleration-structure builder pipelines available. Heavy streaming transitions can still stall.
 
-### 28 November 2026
+### Xbox Series S vs. Series X
 
-Same Radeon test PC. Each row summarises selected runtime reporting intervals from a local development run. Times are CET.
+Measured on the Radeon test PC above on 28 November 2026. FPS values are runtime frame-rate samples with FSR frame generation enabled in each configuration.
 
-| Run | Rendering load | Observed FPS | Frame time |
-| --- | --- | ---: | ---: |
-| 14:24, RT off | First transition sample, 379 draws/frame | 2.4 | 412.3 ms |
-| 14:24, RT off | 12 consecutive intervals at roughly 1,100–1,500 draws/frame | 22.4–25.4 | 39.3–44.6 ms |
-| 14:24, RT off | Heavy section, roughly 5,700–6,900 draws/frame | 7.8–9.0 | 111.0–127.4 ms |
-| 14:17, RT on | First heavy interval, 1,761 draws/frame | 0.4 | 2,766.0 ms |
-| 14:17, RT on | Seven consecutive intervals at roughly 1,300–1,700 draws/frame | 13.0–15.5 | 64.4–77.2 ms |
-| 14:28, RT on | First transition sample, 342 draws/frame | 1.8 | 549.4 ms |
-| 14:28, RT on | Three consecutive later intervals at roughly 2,100–4,200 draws/frame | 10.1–11.8 | 84.9–99.1 ms |
+| Console profile | Output and upscaling | RT | First transition sample | Later FPS | Heavy scene |
+| --- | --- | --- | ---: | ---: | ---: |
+| **Xbox Series S** | 1080p, console upscaler + FSR 3 frame generation | Off | 2.4 FPS (412.3 ms) | **22.4–25.4 FPS** (39.3–44.6 ms), about one minute at 1,100–1,500 draws/frame | 7.8–9.0 FPS (111.0–127.4 ms) at 5,700–6,900 draws/frame |
+| **Xbox Series X** | 4K output, AMD FSR Quality + frame generation | On | 0.4 FPS (2,766.0 ms) | **13.0–15.5 FPS** (64.4–77.2 ms) at 1,300–1,700 draws/frame | 6.6–6.8 FPS (147.9–152.3 ms) at 3,200–3,600 draws/frame |
+| **Xbox Series X** | 1080p window fit, 4K output, AMD FSR Performance + frame generation | On | 1.8 FPS (549.4 ms) | **10.1–11.8 FPS** (84.9–99.1 ms) at 2,100–4,200 draws/frame | 3.7 FPS (268.3 ms) at about 4,500 draws/frame during the early transition |
 
-The RT builder reported all 53 host pipelines ready in both RT-on runs. The runs span different scenes and settings, so the samples show observed performance rather than the isolated cost of RT. The 22.4–25.4 FPS stretch lasted about a minute. Performance dropped below 10 FPS later in that run.
+The 1080p-window Series X run used a 1920×1080 FSR input and a 3840×2160 output before window scaling. The RT builder reported 53 ready host pipelines in both Series X runs. These are separate runs with different scenes, RT settings and output paths. The table records what each configuration achieved in its sampled scenes.
 
 
 ## Build and launch

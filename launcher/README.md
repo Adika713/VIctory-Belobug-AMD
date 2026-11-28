@@ -66,6 +66,16 @@ Drive profiles are reversible environment presets:
 
 The launcher does not edit runtime binaries, game files, the pagefile, or your save sources. It only copies selected saves into the configured runtime data directory after confirmation.
 
+## Known repos
+
+The launcher can fetch one extra runtime directly:
+
+- **UMBRA / blackshift** — `https://github.com/Alazuriel/UMBRA/tree/blackshift`
+
+Click **GET UMBRA / BLACKSHIFT** to clone that branch into a sibling folder named `UMBRA-blackshift`, build the diagnostics runtime with `cargo build --locked --profile diag -p victory --features diagnostics`, and add the resulting `target\diag\victory.exe` to the fork dropdown. Requires `git`, `cargo`, and the MSVC build tools. The clone/build runs in the background and writes `launcher/logs/umbra-install-YYYYMMDD-HHMMSS.log`.
+
+Click **OPEN REPO** to open the UMBRA blackshift page in a browser without changing anything.
+
 ## What to send after a test
 
 After a run, click **OPEN LOG FOLDER** and send the newest:

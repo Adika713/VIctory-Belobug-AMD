@@ -18,6 +18,12 @@ $DataDir = Join-Path $DriveRoot 'victory-data-retail'
 $CacheDir = Join-Path $DriveRoot 'victory-cache-retail'
 $SaveTarget = Join-Path $DataDir '7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a'
 
+$UmbraRepoPage = 'https://github.com/Alazuriel/UMBRA/tree/blackshift'
+$UmbraRepoUrl = 'https://github.com/Alazuriel/UMBRA.git'
+$UmbraBranch = 'blackshift'
+$UmbraDir = Join-Path $DriveRoot 'UMBRA-blackshift'
+$UmbraExe = Join-Path $UmbraDir 'target\diag\victory.exe'
+
 $SaveSources = @{
     'CHAPTER 1 - Boat Scene'      = Join-Path $Documents 'CHAPTER 1 - Boat Scene\SARC0000~f3a9b4e1a0576c96'
     "CHAPTER 1 - Jason's House"   = Join-Path $Documents "CHAPTER 1 - Jason's House\SARC0001~f3a9b5e1a0576e49"
@@ -137,7 +143,7 @@ function Get-ForkLabel {
 
 function Get-ForkPaths {
     $found = @()
-    $roots = @($RepoRoot, $Documents)
+    $roots = @($RepoRoot, $Documents, $UmbraDir)
     foreach ($root in $roots) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
         $found += Get-ChildItem -LiteralPath $root -Recurse -Depth 6 -Filter victory.exe -File -ErrorAction SilentlyContinue |
@@ -395,6 +401,12 @@ $xaml = @'
                                 <ComboBox x:Name="ForkBox" Grid.Column="0" Style="{StaticResource NeonCombo}"/>
                                 <Button x:Name="BrowseFork" Grid.Column="1" Margin="8,0,0,0" Height="38" Content="CUSTOM"/>
                             </Grid>
+                            <StackPanel Orientation="Horizontal" Margin="0,-6,0,13">
+                                <Button x:Name="UmbraButton" Height="30" Padding="12,0" Content="GET UMBRA / BLACKSHIFT"
+                                        ToolTip="Clone and build Alazuriel/UMBRA branch blackshift, then select it."/>
+                                <Button x:Name="UmbraRepoButton" Height="30" Margin="8,0,0,0" Padding="12,0"
+                                        Content="OPEN REPO" ToolTip="Open the UMBRA blackshift page in your browser."/>
+                            </StackPanel>
 
                             <TextBlock Text="SAVE SLOT" FontSize="11" Foreground="{StaticResource Muted}" Margin="0,0,0,5"/>
                             <ComboBox x:Name="SaveBox" Margin="0,0,0,13" Style="{StaticResource NeonCombo}" SelectedIndex="0">
@@ -577,7 +589,8 @@ $xmlReader = [System.Xml.XmlReader]::Create([System.IO.StringReader]::new($xaml)
 $window = [System.Windows.Markup.XamlReader]::Load($xmlReader)
 
 $names = @(
-    'RootWindow', 'HeaderBar', 'MinButton', 'CloseButton', 'ForkBox', 'BrowseFork', 'GamePath',
+    'RootWindow', 'HeaderBar', 'MinButton', 'CloseButton', 'ForkBox', 'BrowseFork', 'UmbraButton',
+    'UmbraRepoButton', 'GamePath',
     'BrowseGame', 'SaveBox', 'ConsoleBox', 'ResolutionBox', 'SessionBox', 'ProfileBox',
     'TargetFpsBox', 'PriorityBox', 'RayTracingBox', 'FramegenBox', 'PreloadCheck',
     'ProfileSummary', 'PathStatus', 'StatusLog', 'LaunchButton', 'OpenLogsButton', 'ClockText'
@@ -610,6 +623,71 @@ function Add-ForkItem {
     $item.Tag = $Path
     $item.ToolTip = $Path
     [void]$ui.ForkBox.Items.Add($item)
+}
+
+function Start-UmbraInstall {
+    if ($script:InstallJob -and $script:InstallJob.State -eq 'Running') {
+        Write-Status 'UMBRA install is already running.'
+        return
+    }
+    if (Test-Path -LiteralPath $UmbraExe -PathType Leaf) {
+        Add-ForkItem -Path $UmbraExe
+        for ($i = 0; $i -lt $ui.ForkBox.Items.Count; $i++) {
+            if ($ui.ForkBox.Items[$i].Tag -eq $UmbraExe) { $ui.ForkBox.SelectedIndex = $i; break }
+        }
+        Write-Status "UMBRA blackshift build already exists and is selected: $UmbraExe"
+        return
+    }
+
+    $gitExe = (Get-Command git -ErrorAction SilentlyContinue).Source
+    $cargoExe = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+    if (-not $gitExe -or -not $cargoExe) {
+        Write-Status 'UMBRA install needs both git and cargo on PATH.'
+        return
+    }
+
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $logPath = Join-Path $LogDir "umbra-install-$stamp.log"
+    $script:InstallLogPath = $logPath
+    Add-Content -LiteralPath $logPath -Value ("[{0}] UMBRA blackshift install" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+
+    $script:InstallJob = Start-Job -ScriptBlock {
+        param($GitExe, $CargoExe, $RepoUrl, $Branch, $Dir, $ExpectedExe, $LogPath)
+
+        function Write-InstallLog {
+            param($Message)
+            Add-Content -LiteralPath $LogPath -Value ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $Message)
+        }
+
+        try {
+            if (-not (Test-Path -LiteralPath $Dir)) {
+                Write-InstallLog "Cloning $RepoUrl ($Branch) into $Dir"
+                & $GitExe clone --branch $Branch --single-branch $RepoUrl $Dir 2>&1 | ForEach-Object { Write-InstallLog $_.ToString() }
+                if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
+            } else {
+                Write-InstallLog "Source directory already exists: $Dir"
+            }
+
+            Write-InstallLog 'Building diagnostics runtime with cargo.'
+            Push-Location $Dir
+            try {
+                & $CargoExe build --locked --profile diag -p victory --features diagnostics 2>&1 | ForEach-Object { Write-InstallLog $_.ToString() }
+                if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+            } finally {
+                Pop-Location
+            }
+
+            if (-not (Test-Path -LiteralPath $ExpectedExe -PathType Leaf)) {
+                throw "Build finished but $ExpectedExe was not found"
+            }
+            Write-InstallLog "UMBRA ready: $ExpectedExe"
+        } catch {
+            Write-InstallLog "UMBRA INSTALL FAILED: $($_.Exception.Message)"
+        }
+    } -ArgumentList $gitExe, $cargoExe, $UmbraRepoUrl, $UmbraBranch, $UmbraDir, $UmbraExe, $logPath
+
+    Write-Status "UMBRA blackshift install started in the background. Log: $logPath"
 }
 
 foreach ($path in (Get-ForkPaths)) { Add-ForkItem -Path $path }
@@ -655,6 +733,8 @@ $script:LogWriter = $null
 $script:LogPath = $null
 $script:OutputSubscription = $null
 $script:ErrorSubscription = $null
+$script:InstallJob = $null
+$script:InstallLogPath = $null
 
 function New-SessionLog {
     param([string]$Label)
@@ -867,6 +947,9 @@ $ui.BrowseFork.Add_Click({
     }
 })
 
+$ui.UmbraButton.Add_Click({ Start-UmbraInstall })
+$ui.UmbraRepoButton.Add_Click({ Start-Process $UmbraRepoPage })
+
 $ui.BrowseGame.Add_Click({
     $selected = Select-Exe -InitialPath $ui.GamePath.Text
     if ($selected) {
@@ -948,6 +1031,22 @@ $script:timer = [System.Windows.Threading.DispatcherTimer]::new()
 $script:timer.Interval = [TimeSpan]::FromSeconds(1)
 $script:timer.Add_Tick({
     $ui.ClockText.Text = Get-Date -Format 'yyyy-MM-dd  HH:mm:ss'
+
+    if ($script:InstallJob -and $script:InstallJob.State -ne 'Running') {
+        [void](Receive-Job $script:InstallJob -ErrorAction SilentlyContinue)
+        Remove-Job $script:InstallJob -Force -ErrorAction SilentlyContinue
+        $script:InstallJob = $null
+        if (Test-Path -LiteralPath $UmbraExe -PathType Leaf) {
+            Add-ForkItem -Path $UmbraExe
+            for ($i = 0; $i -lt $ui.ForkBox.Items.Count; $i++) {
+                if ($ui.ForkBox.Items[$i].Tag -eq $UmbraExe) { $ui.ForkBox.SelectedIndex = $i; break }
+            }
+            Write-Status "UMBRA blackshift is ready and selected: $UmbraExe"
+        } else {
+            Write-Status "UMBRA install failed. See log: $($script:InstallLogPath)"
+        }
+    }
+
     if (-not $script:Session) { return }
 
     $session = $script:Session

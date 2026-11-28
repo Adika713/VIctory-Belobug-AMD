@@ -15,6 +15,23 @@ AMD Ryzen 5 5600X (6 cores, 12 threads), Radeon RX 9060 XT (driver 32.0.31044.16
 
 These are runtime reporting intervals across different workloads and builds. A controlled RT comparison, whole-run average, 1% lows, and NVIDIA benchmarks are unavailable. The tester reported that visible flicker disappeared with RT enabled. The latest run reported all 53 acceleration-structure builder pipelines available. Heavy streaming transitions can still stall.
 
+### 28 November 2026
+
+Same Radeon test PC. Each row summarises selected runtime reporting intervals from a local development run. Times are CET.
+
+| Run | Rendering load | Observed FPS | Frame time |
+| --- | --- | ---: | ---: |
+| 14:24, RT off | First transition sample, 379 draws/frame | 2.4 | 412.3 ms |
+| 14:24, RT off | 12 consecutive intervals at roughly 1,100–1,500 draws/frame | 22.4–25.4 | 39.3–44.6 ms |
+| 14:24, RT off | Heavy section, roughly 5,700–6,900 draws/frame | 7.8–9.0 | 111.0–127.4 ms |
+| 14:17, RT on | First heavy interval, 1,761 draws/frame | 0.4 | 2,766.0 ms |
+| 14:17, RT on | Seven consecutive intervals at roughly 1,300–1,700 draws/frame | 13.0–15.5 | 64.4–77.2 ms |
+| 14:28, RT on | First transition sample, 342 draws/frame | 1.8 | 549.4 ms |
+| 14:28, RT on | Three consecutive later intervals at roughly 2,100–4,200 draws/frame | 10.1–11.8 | 84.9–99.1 ms |
+
+The RT builder reported all 53 host pipelines ready in both RT-on runs. The runs span different scenes and settings, so the samples show observed performance rather than the isolated cost of RT. The 22.4–25.4 FPS stretch lasted about a minute. Performance dropped below 10 FPS later in that run.
+
+
 ## Build and launch
 
 Use Windows x64, a CPU with AVX2, a Direct3D 12 GPU with Shader Model 6.6 and mesh shaders, MSVC build tools, Rust via rustup, and Python 3 with Tk. Configure paths outside the checkout with [victory.example.toml](victory.example.toml) if needed.

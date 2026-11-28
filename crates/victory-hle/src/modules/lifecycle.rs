@@ -10,7 +10,8 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -226,6 +227,60 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// The host executable's RT_GROUP_ICON id (apps/victory/assets/umbra.rc).
+/// The title's own GetModuleHandleW shim returns the mapped guest image,
+/// so call the real Win32 API imported above instead.
+fn set_umbra_window_icon(hwnd: HWND) {
+    // Don't replace the icons of child controls or auxiliary tool windows.
+    // The hook is invoked on the creating thread for a live window.
+    unsafe {
+        let style = wm::GetWindowLongW(hwnd, wm::GWL_STYLE) as u32;
+        let ex_style = wm::GetWindowLongW(hwnd, wm::GWL_EXSTYLE) as u32;
+        if style & wm::WS_CHILD != 0 || ex_style & wm::WS_EX_TOOLWINDOW != 0 {
+            return;
+        }
+    }
+    // Two process-lifetime handles: no per-window allocations, no destruction
+    // while a window still refers to the icons. Avoid LR_SHARED's size cache.
+    static ICONS: OnceLock<(usize, usize)> = OnceLock::new();
+    let &(large, small) = ICONS.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        if module.is_null() {
+            return (0, 0);
+        }
+        let load = |cx, cy| {
+            wm::LoadImageW(
+                module,
+                1usize as PCWSTR, // MAKEINTRESOURCEW(1), not a string
+                wm::IMAGE_ICON,
+                wm::GetSystemMetrics(cx).max(1),
+                wm::GetSystemMetrics(cy).max(1),
+                0,
+            ) as usize
+        };
+        let large = load(wm::SM_CXICON, wm::SM_CYICON);
+        let small = load(wm::SM_CXSMICON, wm::SM_CYSMICON);
+        if large == 0 || small == 0 {
+            tracing::warn!(large = large != 0, small = small != 0,
+                "UMBRA window icon resource unavailable; check the victory.exe icon build");
+        }
+        (large, small)
+    });
+    // Set the actual HWND's icon using the default Win32 handler, even if
+    // the guest window procedure ignores WM_SETICON. Use either loaded size
+    // as a fallback if the other could not be loaded.
+    let large = if large != 0 { large } else { small };
+    let small = if small != 0 { small } else { large };
+    if large == 0 {
+        return;
+    }
+    unsafe {
+        wm::DefWindowProcW(hwnd, wm::WM_SETICON, wm::ICON_BIG as WPARAM, large as LPARAM);
+        wm::DefWindowProcW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as WPARAM, small as LPARAM);
+    }
+    tracing::info!("UMBRA window icon applied (big and small)");
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     if hwnd.is_null() {
@@ -238,6 +293,7 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    set_umbra_window_icon(hwnd);
 }
 
 extern "system" fn window_proc(

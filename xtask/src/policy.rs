@@ -34,6 +34,21 @@ const EXCEPTIONS: &[(&str, &str)] = &[(
     "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
 )];
 
+/// Reviewed UMBRA launcher artwork and the compiled Windows icon resource.
+/// The exact path, length and BLAKE3 digest must all match. No other binaries
+/// are authorized by this list. Update only after reviewing new artwork.
+const UMBRA_ART: &[(&str, usize, &str)] = &[
+    ("UMBRA.ico", 190789, "0ff711efa36ca21fd16e8d2605098453c0e3a4df1ecf084a3319497e31ccb389"),
+    ("apps/victory/assets/umbra.ico", 190789, "0ff711efa36ca21fd16e8d2605098453c0e3a4df1ecf084a3319497e31ccb389"),
+    ("apps/victory/assets/umbra.res", 191080, "f35c46188441f22605e4d06bda811ba2d6df72269892499e42b65783fe7a4009"),
+    ("umbra_launcher/logo.png", 14973, "04ffda3c1cfffea6089f06c9b641c87c005491e8013f7e9ae818eed3f92d598d"),
+    ("umbra_launcher/webui/icons/icon.ico", 72006, "06f9d774b86b551509c61977414a66a934431874749440465366bb8be7d80320"),
+    ("umbra_launcher/webui/icons/icon.png", 44759, "207cbf23e787f5a2dc739cc5e211d29dca1d7e00654a891e810500ca2d5090a5"),
+    ("umbra_launcher/webui/icons/icon.rgba", 262144, "e5f60722678fcb8092aac4bd1daaec373be28f6ff4fcb29bc1f14e54731f3392"),
+    ("umbra_launcher/webui/ui/emblem.png", 4957, "26861f22095f5a9628aff561c5ad5cf1b84178a4479f37fec2138124f5d37c13"),
+    ("umbra_launcher/webui/ui/logo.png", 14973, "04ffda3c1cfffea6089f06c9b641c87c005491e8013f7e9ae818eed3f92d598d"),
+];
+
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -146,13 +161,26 @@ fn list_files(root: &Path, staged: bool) -> Result<Vec<String>> {
 /// All problems with one file. Pure, for testing.
 pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
+    if let Some((_, size, digest)) = UMBRA_ART.iter().find(|(p, _, _)| *p == path) {
+        if content.len() == *size && blake3::hash(content).to_hex().as_str() == *digest {
+            return problems;
+        }
+        problems.push("UMBRA artwork does not match its reviewed fingerprint".to_owned());
+        return problems;
+    }
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     let allowed = ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
-    if !allowed {
+    // Scope new source types to the launcher and the two benchmark scripts.
+    // They still pass all existing size, magic and embedded-data checks.
+    let launcher_source = path.starts_with("umbra_launcher/")
+        && matches!(ext.as_deref(), Some("py" | "js" | "html" | "css"));
+    let benchmark_source = matches!(path, "scripts/measure_windows.py" | "scripts/scene_ab.py");
+    let icon_script = path == "apps/victory/assets/umbra.rc";
+    if !(allowed || launcher_source || benchmark_source || icon_script) {
         problems.push("file type not on the allowlist".to_owned());
     }
     if content.len() > MAX_FILE_SIZE {
@@ -236,6 +264,17 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn blackshift_policy_is_scoped() {
+        assert!(check("umbra_launcher/test.py", b"print(1)\n").is_empty());
+        assert!(check("umbra_launcher/webui/ui/style.css", b"body {}\n").is_empty());
+        assert!(!check("other.py", b"print(1)\n").is_empty());
+        assert!(!check("umbra_launcher/other.png", b"\x89PNG\0").is_empty());
+        assert!(!check("umbra_launcher/logo.png", b"fake").is_empty());
+        assert!(!check("umbra_launcher/test.py", b"MZ\0").is_empty());
+        assert!(!check("umbra_launcher/test.py", &vec![b'A'; 1024]).is_empty());
     }
 
     #[test]

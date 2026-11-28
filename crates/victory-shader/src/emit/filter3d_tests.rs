@@ -180,3 +180,60 @@ fn by_hand_and_by_the_card_agree() {
         }
     }
 }
+
+/// A 3D point at a texel centre, plus signed packed offsets. A16 packs the
+/// coordinates but not the offset dword. Explicit LOD + offset also translates.
+#[test]
+fn packed_sample_offsets_xyz_and_a16() {
+    let mut native = program();
+    // Reuse the existing SRV/UAV and immediate sampler setup (14 dwords).
+    let mut words: Vec<u32> = native.code.chunks_exact(4)
+        .map(|w| u32::from_le_bytes(w.try_into().unwrap())).take(14).collect();
+    let cases = [
+        (0x37u32, false, 0x0001_003f_u32, [0.0, 10.0, 200.0, 1.0]),
+        (0x37, true, 0x003f_0100, [1.0, 20.0, 0.0, 1.0]),
+        (0x34, false, 0x0001_3f01, [2.0, 0.0, 200.0, 1.0]),
+    ];
+    for (i, &(op, a16, offset, _)) in cases.iter().enumerate() {
+        // All coordinates = 0.375 (texel 1 on the 4^3 volume).
+        // A16 packs X/Y together, Z and optional LOD in the next dword.
+        let mut addr = vec![offset];
+        if a16 {
+            addr.extend([0x3600_3600, 0x0000_3600]);
+        } else {
+            addr.extend([0.375f32.to_bits(); 3]);
+            if op == 0x34 { addr.push(0); }
+        }
+        for (reg, value) in addr.into_iter().enumerate() {
+            words.extend([0x7E00_02FF | ((reg as u32) << 17), value]);
+        }
+        words.extend([0xF000_0F10 | (op << 18), 0x00C4_0A00 | if a16 { 1 << 30 } else { 0 }]);
+        for ch in 0..4u32 {
+            words.extend([0xE070_1000 | ((i as u32 * 4 + ch) * 4), 0x8003_000F | ((10 + ch) << 8)]);
+        }
+    }
+    words.push(0xBF81_0000);
+    native.code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let mut shader = build_compute_shader(&native).expect("offset samples translate").0;
+    shader.static_samplers = shader.samplers.iter().map(|&w| super::StaticSampler::from_words(w)).collect();
+    let texels: Vec<_> = (0..N * N * N).map(|i| [
+        (i % N) as f32, 10.0 * (i / N % N) as f32,
+        100.0 * (i / (N * N)) as f32, 1.0,
+    ]).collect();
+    for (name, warp) in [("WARP", true), ("hardware", false)] {
+        let Ok(host) = Host::new(warp) else {
+            eprintln!("no SM 6.6 {name} device; skipped");
+            continue;
+        };
+        let (root, pso) = host.compute_pipeline(&shader).unwrap();
+        let out = host.dispatch(&root, &pso, &Dispatch {
+            roots: vec![(0, Root::Constants(vec![0; shader.user_data_dwords() as usize]))],
+            views: &[View::Texture3D(N, N, N, &texels), View::RawUav(4 * cases.len() as u32)],
+            samplers: &[], groups: [1, 1, 1],
+        }).unwrap();
+        let got: Vec<_> = out[0].iter().copied().map(f32::from_bits).collect();
+        for (i, (_, _, _, want)) in cases.iter().enumerate() {
+            assert_eq!(&got[4*i..4*i+4], want, "{name}, case {i}");
+        }
+    }
+}

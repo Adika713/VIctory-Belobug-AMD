@@ -34,6 +34,17 @@ by the project owner's decision (2026-11-23), entered as an exception in
 repository's licence does not cover them. Nothing else of this kind is
 accepted.
 
+## Blackshift launcher exception
+
+The first-party launcher Python, JavaScript, HTML, CSS, benchmark scripts and
+Windows icon resource script are permitted in their scoped source paths.
+All normal text, size and embedded-data checks still apply. The reviewed
+UMBRA logo/icon files and compiled icon resource are permitted only at their
+exact paths, sizes and BLAKE3 digests recorded in `xtask/src/policy.rs`.
+No arbitrary binary, game data, shader dump or third-party proprietary asset
+is permitted by this exception. Embedded logo data is replaced with a file
+reference.
+
 ## Where data lives
 
 Outside the repository, configured in `victory.toml`: `game_dir` (the

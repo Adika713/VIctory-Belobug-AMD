@@ -310,7 +310,7 @@ impl Detached {
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -344,6 +344,100 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Opt-in pressure reclamation; the ordinary recycling policy stays unchanged.
+#[cfg(windows)]
+fn idle_trim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UMBRA_IDLE_LIST_TRIM").is_some_and(|v| v == "1"))
+}
+
+/// Keep a warm reserve and only trim lists that have not been reused for a
+/// while. IDLE is oldest first, with fresh_list taking the newest at the end.
+#[cfg(windows)]
+fn idle_trim_count(len: usize, pressure: bool, now: u64, times: impl Iterator<Item = u64>) -> usize {
+    if !pressure {
+        return 0;
+    }
+    const KEEP: usize = 256;
+    const MAX_PER_SWEEP: usize = 16;
+    const AGE_MS: u64 = 10_000;
+    times.take(len.saturating_sub(KEEP).min(MAX_PER_SWEEP))
+        .take_while(|&since| now.saturating_sub(since) >= AGE_MS)
+        .count()
+}
+
+/// Called by the existing once-a-second memory sweep. Entries in IDLE have
+/// already completed GPU execution, been reset and released their uploads.
+/// Remove ownership under the pool lock, then release COM objects outside it.
+#[cfg(windows)]
+pub(crate) fn trim_idle_lists(pressure: bool) {
+    if !idle_trim_enabled() {
+        return;
+    }
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+    static TICKS: AtomicU64 = AtomicU64::new(0);
+    let tick = TICKS.fetch_add(1, Relaxed);
+    let now = crate::host::coarse_ms();
+    let (before, after, released, released_bytes) = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let before = idle.0.len();
+        let n = idle_trim_count(before, pressure, now, idle.0.iter().map(|i| i.2));
+        let released: Vec<_> = idle.0.drain(..n).collect();
+        let bytes = released.iter().map(|i| i.1).sum::<u64>();
+        idle.1 -= bytes;
+        (before, idle.0.len(), released, bytes)
+    };
+    let count = released.len() as u64;
+    drop(released);
+    let total = DROPPED.fetch_add(count, Relaxed) + count;
+    if count != 0 || tick % 5 == 0 {
+        tracing::info!(pressure, before, after, released = count, total,
+            scratch_mib = released_bytes as f64 / 1048576.0,
+            physical_free_mib = ?crate::host::available_physical_ram().map(|v| v >> 20),
+            "UMBRA idle list trim");
+    }
+}
+
+/// Reclaim high-water indirect buffers from cold, completed lists without
+/// throwing away the primary command allocator. No resource in a flight or
+/// in a title's open list is considered. Drop COM references after unlocking.
+#[cfg(windows)]
+pub(crate) fn reclaim_idle_indirect_memory(pressure: bool) {
+    if !pressure || !crate::host::reclaim_list_memory() {
+        return;
+    }
+    let now = crate::host::coarse_ms();
+    let (released, bytes, lists) = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut released = Vec::new();
+        let (mut bytes, mut lists) = (0u64, 0usize);
+        // Limit expensive driver releases per sweep. Scan past empty caches
+        // so a long-idle list already trimmed cannot starve a later one.
+        for item in &mut idle.0 {
+            if lists == 32 || bytes >= 64 << 20 {
+                break;
+            }
+            if now.saturating_sub(item.2) < 5_000 {
+                continue;
+            }
+            let (buffers, size) = item.0.take_idle_indirect_memory();
+            if !buffers.is_empty() {
+                lists += 1;
+                bytes += size;
+                released.extend(buffers);
+            }
+        }
+        (released, bytes, lists)
+    };
+    let buffers = released.len();
+    drop(released);
+    if buffers != 0 {
+        tracing::info!(lists, buffers, logical_mib = bytes as f64 / 1048576.0,
+            "UMBRA cold indirect memory released");
+    }
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
@@ -351,13 +445,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -371,7 +465,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
@@ -381,10 +475,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // As the title's reset does: what the list kept for its commands
         // goes, its allocators stay.
         host.reset();
+        host.return_completed_prelude();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, crate::host::coarse_ms()));
             idle.1 += bytes;
         }
     }
@@ -448,6 +543,40 @@ fn cut(this: This, wait: ValueWait) {
     }
 }
 
+/// Optional extra cut at a copy previously implicated in a real same-list
+/// planner refusal. Use the normal part/detach path; no artificial wait
+/// and no change to the copy's barriers or to the planner's checks.
+#[cfg(windows)]
+fn cut_after_placed(this: This, dst: usize, len: usize) {
+    if !crate::host::wants_same_list_cut(dst, len) || !crate::queue::cuts() {
+        return;
+    }
+    // SAFETY: the recording thread owns this list; callers have finished
+    // using the previous host-list reference before entering here.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    // At most one extra cut, and only on an otherwise uncut compute list.
+    // Graphics state replay has known limitations; leave it alone.
+    if list.kind != 2 || !list.earlier.is_empty() || !list.gate.is_empty()
+        || !list.state.lock().unwrap_or_else(|e| e.into_inner()).can_cut_after_copy()
+    {
+        crate::host::note_same_list_cut(false);
+        return;
+    }
+    let Some(current) = list.host.as_ref() else { return; };
+    let Some(fresh) = fresh_list() else {
+        crate::host::note_same_list_cut(false);
+        return;
+    };
+    current.close();
+    if let Some(done) = list.host.replace(fresh) {
+        list.earlier.push(Part { waits: Vec::new(), host: done });
+    }
+    if let Some(host) = list.host.as_ref() {
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).replay_after_copy(host);
+    }
+    crate::host::note_same_list_cut(true);
+}
+
 /// Whether list `this` recorded a wait for a memory value (with waits cut
 /// into lists).
 #[cfg(windows)]
@@ -475,21 +604,21 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// state (its dynamic descriptor slots) go with its last part, which runs
 /// last.
 /// shortcut: a list the submission names a second time runs again only if
-/// it has one part and that part is in the entry being filled; otherwise
+/// its parts have no waits and are in the entry being filled; otherwise
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
-    // The lists taken: where its one host list is (entry, place), or none
-    // for a list of several parts.
-    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    // The lists taken: the range of parts in one entry if it had no waits,
+    // or none when it crossed a wait.
+    let mut seen: Vec<(This, Option<(usize, std::ops::Range<usize>)>)> = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
+        if let Some((_, at)) = seen.iter().find(|(t, _)| *t == this) {
             match at {
-                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+                Some((entry, places)) if *entry + 1 == parts.len() => parts[*entry].2.extend(places.clone()),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| {
@@ -517,7 +646,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
-        let single = earlier.is_empty() && gate.is_empty();
+        let no_waits = gate.is_empty() && earlier.iter().all(|p| p.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
             .map(|part| {
@@ -539,7 +668,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 _state: state,
             },
         ));
-        let mut last = None;
+        let mut first_place = None;
+        let mut end_place = 0;
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -549,9 +679,10 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             let place = taken.len();
             order.push(place);
             taken.push(detached);
-            last = Some((entry, place));
+            first_place.get_or_insert(place);
+            end_place = place + 1;
         }
-        seen.push((this, if single { last } else { None }));
+        seen.push((this, no_waits.then(|| (parts.len() - 1, first_place.unwrap_or(0)..end_place))));
     }
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
@@ -956,6 +1087,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     }
     if list.place_copy(to as usize, from as usize, len) {
         with_state(this, |_, state| state.copied());
+        cut_after_placed(this, to as usize, len);
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1548,6 +1680,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
             with_state(this, |_, state| state.copied());
+            cut_after_placed(this, dst as usize, len);
             return;
         }
         list.defer(move || {
@@ -2478,6 +2611,18 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_trim_respects_age_pressure_and_warm_reserve() {
+        assert_eq!(idle_trim_count(512, false, 20_000, std::iter::repeat(0)), 0);
+        assert_eq!(idle_trim_count(256, true, 20_000, std::iter::repeat(0)), 0);
+        assert_eq!(idle_trim_count(260, true, 20_000, std::iter::repeat(0)), 4);
+        assert_eq!(idle_trim_count(512, true, 20_000, std::iter::repeat(0)), 16);
+        assert_eq!(idle_trim_count(512, true, 20_000, [0, 10_000, 10_001].into_iter()), 2);
+        assert_eq!(idle_trim_count(512, true, 20_000, std::iter::repeat(19_000)), 0);
+        assert_eq!(idle_trim_count(512, true, 20_000, std::iter::repeat(21_000)), 0);
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

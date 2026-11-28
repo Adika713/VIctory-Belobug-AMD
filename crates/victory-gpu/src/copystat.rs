@@ -379,16 +379,56 @@ fn big_blocks() -> String {
     if text.is_empty() { "none".into() } else { text.join(", ") }
 }
 
-/// The system's allocator with every block counted in [`OWN`] (two atomic
+// Only Rust-owned allocations use this backend. Build mimalloc with
+// MI_OVERRIDE=OFF; do not redirect CRT allocation or swap live heaps.
+#[cfg(umbra_mimalloc)]
+mod native_allocator {
+    use std::alloc::{GlobalAlloc, Layout};
+    use std::ffi::c_void;
+
+    #[link(name = "umbra_mimalloc", kind = "raw-dylib")]
+    unsafe extern "C" {
+        fn mi_malloc_aligned(size: usize, alignment: usize) -> *mut c_void;
+        fn mi_zalloc_aligned(size: usize, alignment: usize) -> *mut c_void;
+        fn mi_realloc_aligned(p: *mut c_void, size: usize, alignment: usize) -> *mut c_void;
+        fn mi_free(p: *mut c_void);
+    }
+
+    pub(super) struct Native;
+
+    // SAFETY: all pointers and layouts remain with the same allocator.
+    // The DLL provides aligned allocation, zeroing, realloc and cross-thread free.
+    unsafe impl GlobalAlloc for Native {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            unsafe { mi_malloc_aligned(layout.size(), layout.align()).cast() }
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            unsafe { mi_zalloc_aligned(layout.size(), layout.align()).cast() }
+        }
+        unsafe fn dealloc(&self, p: *mut u8, _layout: Layout) {
+            unsafe { mi_free(p.cast()) }
+        }
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            unsafe { mi_realloc_aligned(p.cast(), size, layout.align()).cast() }
+        }
+    }
+}
+
+#[cfg(umbra_mimalloc)]
+const BACKEND: native_allocator::Native = native_allocator::Native;
+#[cfg(not(umbra_mimalloc))]
+const BACKEND: std::alloc::System = std::alloc::System;
+
+/// The selected allocator with every block counted in [`OWN`] (two atomic
 /// additions per allocation and per release: diagnostics builds only).
 struct Counting;
 
-// SAFETY: every call goes to the system's allocator unchanged; only
+// SAFETY: every call goes to the same selected allocator unchanged; only
 // counters are kept beside it.
 unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc(layout) };
+        let at = unsafe { BACKEND.alloc(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -398,7 +438,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let at = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        let at = unsafe { BACKEND.alloc_zeroed(layout) };
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
@@ -410,12 +450,12 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         own(layout.size(), false);
         big(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
-        unsafe { std::alloc::System.dealloc(at, layout) };
+        unsafe { BACKEND.dealloc(at, layout) };
     }
 
     unsafe fn realloc(&self, at: *mut u8, layout: std::alloc::Layout, size: usize) -> *mut u8 {
         // SAFETY: the caller's contract, passed on.
-        let moved = unsafe { std::alloc::System.realloc(at, layout, size) };
+        let moved = unsafe { BACKEND.realloc(at, layout, size) };
         if !moved.is_null() {
             own(layout.size(), false);
             own(size, true);
@@ -428,6 +468,42 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
 
 #[global_allocator]
 static HEAP: Counting = Counting;
+
+#[cfg(test)]
+mod allocator_contract_tests {
+    use super::BACKEND;
+    use std::alloc::{GlobalAlloc, Layout};
+
+    #[test]
+    fn alignment_zeroing_realloc_and_cross_thread_free() {
+        for align in [1, 8, 16, 64, 256, 4096] {
+            for size in [1, 15, 32, 1023, 8192, 65536] {
+                let layout = Layout::from_size_align(size, align).unwrap();
+                let grown = size * 2 + 1;
+                unsafe {
+                    let p = BACKEND.alloc_zeroed(layout);
+                    assert!(!p.is_null());
+                    assert_eq!(p as usize % align, 0);
+                    assert!(std::slice::from_raw_parts(p, size).iter().all(|&b| b == 0));
+                    p.write_bytes(0xA5, size);
+                    let q = BACKEND.realloc(p, layout, grown);
+                    if q.is_null() {
+                        BACKEND.dealloc(p, layout);
+                        panic!("unexpected allocation failure");
+                    }
+                    assert_eq!(q as usize % align, 0);
+                    assert!(std::slice::from_raw_parts(q, size).iter().all(|&b| b == 0xA5));
+                    let address = q as usize;
+                    let grown_layout = Layout::from_size_align(grown, align).unwrap();
+                    std::thread::spawn(move || {
+                        BACKEND.dealloc(address as *mut u8, grown_layout);
+                    }).join().unwrap();
+                }
+            }
+        }
+    }
+}
+
 
 #[cfg(test)]
 mod command_tests {
@@ -1345,13 +1421,13 @@ pub(crate) fn log(frames: f64) {
     }
     tracing::info!(
         "  waits for every earlier shader write, per frame: {:.0} for the title's barrier groups, {:.0} \
-         for its barriers on buffers; {:.0} indirect commands bounded (a dispatch of ours between two \
-         such waits each); barrier experiment {}",
+         for its barriers on buffers; {:.0} indirect clamps recorded; barrier experiment {}",
         c[C::WaitsForGroups as usize],
         c[C::WaitsForBuffers as usize],
         c[C::IndirectBounded as usize],
         barrier_test()
     );
+    crate::indirect::log_barriers(frames);
     // What is compared after submissions, largest first, and how much of
     // it shaders had written.
     let compared = COMPARED.lock().unwrap_or_else(|e| e.into_inner()).take();

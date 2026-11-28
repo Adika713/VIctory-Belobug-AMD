@@ -165,13 +165,14 @@ impl Shader {
                     KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
-                    Ok(t) => tracing::info!(
+                    Ok(t) if !quiet_success_logs() => tracing::info!(
                         stage = self.stage,
                         hash = %self.hash,
                         user_data = t.host.user_data.len(),
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
+                    Ok(_) => {},
                     Err(e) => tracing::warn!(
                         stage = self.stage,
                         hash = %self.hash,
@@ -432,6 +433,12 @@ fn pipeline<'a>(this: This) -> &'a Pipeline {
     unsafe { &*this.cast::<Pipeline>() }
 }
 
+/// Optional low-noise performance runs: warnings and errors are unchanged.
+pub(crate) fn quiet_success_logs() -> bool {
+    static QUIET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *QUIET.get_or_init(|| std::env::var_os("VICTORY_UMBRA_QUIET_PIPELINES").is_some_and(|v| v == "1"))
+}
+
 /// List method: logs each pipeline's shaders the first time a list binds
 /// it, so a run lists the shaders its frames need first.
 pub(crate) fn bound(this: This) {
@@ -440,6 +447,9 @@ pub(crate) fn bound(this: This) {
     }
     let p = pipeline(this);
     if p.bound.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    if quiet_success_logs() {
         return;
     }
     let frame = crate::frame::current();

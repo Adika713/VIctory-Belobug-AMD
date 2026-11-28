@@ -110,6 +110,14 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    // Only allocations made by the new bounded path are counted here.
+    native_local: bool,
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if self.native_local { NATIVE_LIVE.fetch_sub(self.size, Ordering::AcqRel); }
+    }
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -135,28 +143,98 @@ fn on_card() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
+// No more than 128 MiB of this optional type, including live flights and
+// spare buffers. Keep a 256 MiB local-budget reserve; fail closed if DXGI
+// cannot report a budget. Neither title memory nor its writeback is changed.
+const NATIVE_MAX: u64 = 128 << 20;
+const NATIVE_RESERVE: u64 = 256 << 20;
+static NATIVE_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+// Requests satisfied by local/normal memory, logical bytes local, new local
+// allocations, pressure/budget fallbacks, failed local allocations.
+static NATIVE_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+fn native_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UMBRA_NATIVE_SEND").is_some_and(|v| v == "1"))
+}
+
+fn native_room(info: Option<[u64; 4]>, extra: u64) -> bool {
+    info.is_some_and(|[budget, used, ..]| budget.saturating_sub(used) >= NATIVE_RESERVE.saturating_add(extra))
+}
+
+fn native_count(local: bool, requested: u64) {
+    NATIVE_STATS[if local { 0 } else { 1 }].fetch_add(1, Ordering::Relaxed);
+    if local { NATIVE_STATS[2].fetch_add(requested, Ordering::Relaxed); }
+}
+
+pub(super) fn native_report(frames: f64) {
+    if !native_on() { return; }
+    let t = NATIVE_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+    tracing::info!(local_requests = t[0], normal_requests = t[1],
+        local_mib_per_frame = t[2] as f64 / (1 << 20) as f64 / frames.max(1.0),
+        new_local = t[3], pressure_or_cap = t[4], failed_local = t[5],
+        live_mib = NATIVE_LIVE.load(Ordering::Relaxed) >> 20,
+        "UMBRA native send GPU upload");
+}
+
+fn memory(host: &Host, requested: u64) -> Option<Memory> {
+    if !native_on() {
+        // Exact old selection/allocation policy when the new path is off.
+        {
+            let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= requested).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+            if let Some(i) = fit { return Some(spare.swap_remove(i)); }
+        }
+        let size = requested.max(8 << 20).next_power_of_two();
+        let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
+        let (buffer, data) = match mapped { Some(made) => made, None => host.upload_buffer(size)? };
+        name(&buffer, || "bytes a submission sends up".into());
+        return Some(Memory { buffer, data: data as usize, size, native_local: false });
+    }
+    let size = requested.max(8 << 20).checked_next_power_of_two()?;
+    let supported = host.mapped_card_memory();
+    let info = if supported { host.video_memory() } else { None };
+    let prefer_local = supported && native_room(info, 0) && size <= NATIVE_MAX;
+    // Reuse a local allocation only while the local budget permits it. On
+    // pressure drop idle local allocations, never the ones held by flights.
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
+        if !prefer_local { spare.retain(|m| !m.native_local); }
+        if prefer_local {
+            if let Some(i) = spare.iter().enumerate().filter(|(_, m)| m.native_local && m.size >= requested)
+                .min_by_key(|(_, m)| m.size).map(|(i, _)| i) {
+                native_count(true, requested);
+                return Some(spare.swap_remove(i));
+            }
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None => host.upload_buffer(size)?,
-    };
+    if prefer_local && native_room(info, size) {
+        // Reserve before allocating: concurrent requests cannot exceed the cap.
+        if NATIVE_LIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |live| live.checked_add(size).filter(|&n| n <= NATIVE_MAX)).is_ok() {
+            if let Some((buffer, data)) = host.native_send_upload(size) {
+                NATIVE_STATS[3].fetch_add(1, Ordering::Relaxed);
+                native_count(true, requested);
+                name(&buffer, || "native GPU upload: submission bytes".into());
+                return Some(Memory { buffer, data: data as usize, size, native_local: true });
+            }
+            NATIVE_LIVE.fetch_sub(size, Ordering::AcqRel);
+            NATIVE_STATS[5].fetch_add(1, Ordering::Relaxed);
+        } else { NATIVE_STATS[4].fetch_add(1, Ordering::Relaxed); }
+    } else { NATIVE_STATS[4].fetch_add(1, Ordering::Relaxed); }
+    // Reuse or allocate system-memory upload; never change the bytes, shader
+    // bindings, command ordering, or lifetime of a submission's snapshot.
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = spare.iter().enumerate().filter(|(_, m)| !m.native_local && m.size >= requested)
+        .min_by_key(|(_, m)| m.size).map(|(i, _)| i) {
+        native_count(false, requested);
+        return Some(spare.swap_remove(i));
+    }
+    drop(spare);
+    let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "bytes a submission sends up".into());
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        size,
-    })
+    native_count(false, requested);
+    Some(Memory { buffer, data: data as usize, size, native_local: false })
 }
 
 /// The submission has run.
@@ -166,6 +244,21 @@ pub(super) fn give_back(memory: Memory) {
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
         spare.remove(0);
+    }
+}
+
+#[cfg(test)]
+mod native_send_tests {
+    use super::*;
+    #[test]
+    fn budget_requires_reserve_and_handles_missing_or_overbudget() {
+        let mb = 1u64 << 20;
+        assert!(!native_room(None, 0));
+        assert!(!native_room(Some([100 * mb, 200 * mb, 0, 0]), 0));
+        assert!(!native_room(Some([1024 * mb, 769 * mb, 0, 0]), 0));
+        assert!(native_room(Some([1024 * mb, 768 * mb, 0, 0]), 0));
+        assert!(!native_room(Some([1024 * mb, 768 * mb, 0, 0]), 8 * mb));
+        assert!(native_room(Some([1024 * mb, 760 * mb, 0, 0]), 8 * mb));
     }
 }
 
@@ -227,6 +320,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
+    // WC writes must be visible before the worker reports completion.
+    // Fence each worker's stores, not just the submitting thread's stores.
+    let local = memory.native_local;
     let one = |i: usize| {
         let (from, ranges, to) = work[i];
         let mut to = to as *mut [u32; 2];
@@ -243,12 +339,29 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                 }
             }
         }
+        if local {
+            // SAFETY: this backend executes on x86-64 (SSE2 baseline).
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        }
     };
     crate::land::each_under(work.len(), &one);
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if local {
+        // The original moves are disjoint; no reads from the WC mapping.
+        // Group jobs to avoid a fence for every short copy.
+        crate::land::each_under(moves.len().div_ceil(128), &|i| {
+            let end = ((i + 1) * 128).min(moves.len());
+            for &(from, to, len) in &moves[i * 128..end] {
+                // SAFETY: same disjoint source/destination ranges as copy_all.
+                unsafe { std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, len) };
+            }
+            unsafe { std::arch::x86_64::_mm_sfence() };
+        });
+    } else {
+        crate::shadow::copy_all(moves);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

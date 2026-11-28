@@ -444,7 +444,61 @@ fn requires_order(enabled: bool, args_in_place: bool, count_in_place: bool) -> b
 static IN_PLACE_SEEN: AtomicU64 = AtomicU64::new(0);
 static IN_PLACE_ORDERED: AtomicU64 = AtomicU64::new(0);
 
+// Inspired by Neptune VI's clamp-after-writer approach. Unlike its in-place
+// sanitizer, this uses the existing non-destructive scratch clamp, including
+// the original per-list work budget. No predicted addresses are read.
+fn dependency_batching() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = crate::switch::on("VICTORY_UMBRA_DEPENDENCY_BATCH");
+        tracing::info!(enabled, "UMBRA dependency-aware indirect batching");
+        enabled
+    })
+}
+
+static DEP_BATCH: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+// candidates, opened passes, reused passes, fallback, closed on epoch/call
+fn dependency_batch_line(frames: f64) {
+    if !dependency_batching() { return; }
+    let [candidates, opened, reused, fallback, boundary] = DEP_BATCH.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+    tracing::info!(candidates, opened, reused, fallback, boundary, frames,
+        "UMBRA dependency batch stats (recorded, not executed)");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct DependencyStamp {
+    source: u64,
+    calls: u64,
+    epoch: u64,
+}
+
+impl DependencyStamp {
+    fn at(list: &HostList, source: u64) -> Self {
+        Self { source, calls: list.title_calls(), epoch: list.epoch() }
+    }
+}
+
+struct DependencyBatch {
+    stamp: DependencyStamp,
+    table: crate::indirect::batch::Table,
+    scratch: ID3D12Resource,
+}
+
+#[cfg(test)]
+mod dependency_batch_tests {
+    use super::DependencyStamp;
+    #[test]
+    fn dependency_stamp_rejects_other_source_calls_and_epochs() {
+        let a = DependencyStamp { source: 3, calls: 4, epoch: 5 };
+        assert_eq!(a, a);
+        assert_ne!(a, DependencyStamp { source: 6, ..a });
+        assert_ne!(a, DependencyStamp { calls: 6, ..a });
+        assert_ne!(a, DependencyStamp { epoch: 6, ..a });
+    }
+}
+
 pub(crate) fn in_place_indirect_line(frames: f64) {
+    dependency_batch_line(frames);
     let seen = IN_PLACE_SEEN.swap(0, Ordering::Relaxed);
     let ordered = IN_PLACE_ORDERED.swap(0, Ordering::Relaxed);
     if seen != 0 || ordered != 0 {
@@ -573,6 +627,7 @@ pub(crate) struct State {
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
+    dependency_batch: Option<DependencyBatch>,
     /// The user data bound last, of the last stage that has some (for the
     /// report of a removed device, `crate::host::indirects`).
     #[cfg(feature = "diagnostics")]
@@ -736,6 +791,20 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// read stale.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
+/// Opt-in correction for cached bindless buffer descriptors. Keep the old
+/// refresh path when the actual backing resource cannot be resolved safely.
+fn bound_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("VICTORY_UMBRA_BOUND_REFRESH").is_some_and(|v| v == "1");
+        tracing::info!(enabled, "UMBRA descriptor bound refresh");
+        enabled
+    })
+}
+
+static BOUND_FIXED: AtomicU64 = AtomicU64::new(0);
+static BOUND_UNRESOLVED: AtomicU64 = AtomicU64::new(0);
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -1260,10 +1329,34 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let view = host.mirror(index, heap.handle(index)?, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
-        #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
-            HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+        let (mut shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        let enabled = bound_refresh();
+        if (enabled || cfg!(feature = "diagnostics"))
+            && host.shows(index, &shadow.buffer) == Some(false)
+        {
+            let actual = enabled.then(|| host.bound_buffer_copy(index, &view, address, len)).flatten();
+            if let Some(actual) = actual {
+                // Refresh and picked-UAV tracking must use the same backing
+                // resource the descriptor already names. Do not rewrite the
+                // descriptor or create an additional alias here.
+                shadow = actual;
+                let fixed = BOUND_FIXED.fetch_add(1, Ordering::Relaxed) + 1;
+                if fixed == 1 || fixed.is_multiple_of(16) {
+                    tracing::info!(fixed, unresolved = BOUND_UNRESOLVED.load(Ordering::Relaxed),
+                        "UMBRA descriptor bound refresh progress");
+                }
+            } else {
+                #[cfg(feature = "diagnostics")]
+                HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
+                if enabled {
+                    let unresolved = BOUND_UNRESOLVED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if unresolved == 1 || unresolved.is_multiple_of(16) {
+                        tracing::warn!(index, address, len, unresolved,
+                            fixed = BOUND_FIXED.load(Ordering::Relaxed),
+                            "UMBRA descriptor bound refresh unresolved; original refresh retained");
+                    }
+                }
+            }
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
@@ -1652,6 +1745,24 @@ impl State {
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
         }
+    }
+
+    /// Conservative experiment: do not recreate graphics render target views
+    /// or reuse ambient stand-in bindings at an extra cut.
+    pub(crate) fn can_cut_after_copy(&self) -> bool {
+        !self.targets_set && self.ambient_tables.is_empty()
+    }
+
+    /// Keep the old dynamic slots alive with the title recording, but do
+    /// not reuse bindings to scratch and descriptor snapshots of its old
+    /// host list in the new part. The old part may land before the new one.
+    pub(crate) fn replay_after_copy(&mut self, list: &HostList) {
+        self.copied();
+        self.fresh_tables.clear();
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.recording = 0;
+        self.replay(list);
     }
 
     /// The user-data value of a root argument, as translated shaders read
@@ -2783,7 +2894,7 @@ impl State {
             // copies that texture's texels into it on the host, no upload.
             // (Lighting tables read as R9G9B9E5: 6 to 13 sources a run were
             // counted as failed for want of an upload.)
-            if crate::resource::is_aliased(resource) {
+            if crate::resource::alias_of(resource).is_some() {
                 readable(list, ResourceType::Srv, &view);
                 n[if shown { 2 } else { 5 }] += 1;
                 if !shown {
@@ -4686,6 +4797,10 @@ impl State {
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if let Some((buffer, gpu)) = list.placed_constant(address as usize, size as usize) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -5033,6 +5148,7 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.dependency_batch = None;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5043,18 +5159,21 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
+            self.dependency_batch = None;
             self.batch = None;
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        self.dependency_batch = None;
         self.window = None;
         self.batch = None;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.dependency_batch = None;
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }
@@ -5098,6 +5217,45 @@ impl State {
         let at = table.place(id, offset, kind)?;
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at, SLOT, true))
+    }
+
+    /// Read-only graphics commands may share the pass at the first reader.
+    /// Only consecutive indirect calls on the same source and host recording
+    /// can join; binding changes alone are permitted. All other commands or
+    /// texture/copy state changes close the epoch. The draw order and bindings
+    /// themselves are never moved or merged.
+    fn dependency_batched(
+        &mut self,
+        list: &HostList,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        kind: u32,
+    ) -> Option<(ID3D12Resource, u64, u32, bool)> {
+        let id = args.id();
+        let offset = args.offset(arguments);
+        let stamp = DependencyStamp::at(list, id);
+        if let Some(b) = &mut self.dependency_batch {
+            if b.stamp == stamp {
+                if let Some(at) = b.table.place_ordered(id, offset, kind) {
+                    DEP_BATCH[2].fetch_add(1, Ordering::Relaxed);
+                    return Some((b.scratch.clone(), at, crate::indirect::batch::SLOT, false));
+                }
+            } else {
+                DEP_BATCH[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        self.dependency_batch = None;
+        unsettle_indirect(list);
+        let (mut table, scratch) = crate::indirect::open_ordered_batch(list, (id, &args.buffer))?;
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let at = table.place_ordered(id, offset, kind)?;
+        // Capture before prepare/bind: if the binding records a resource
+        // state change or a placed copy, its next reader starts another pass.
+        let stamp = DependencyStamp::at(list, id);
+        self.dependency_batch = Some(DependencyBatch { stamp, table, scratch: scratch.clone() });
+        DEP_BATCH[1].fetch_add(1, Ordering::Relaxed);
+        Some((scratch, at, crate::indirect::batch::SLOT, true))
     }
 
     /// Indirect execution of a one-argument signature of `kind` (PC
@@ -5205,11 +5363,29 @@ impl State {
             self.batch = None;
             self.window = None;
         }
-        // One record without a count: clamped in a batch (`batches`).
-        let batch = if !ordered && batches() > 0 && max == 1 && count.is_none() {
+        // Keep the old ordered policy, except for the explicitly opted-in
+        // non-writing graphics subset. Never batch a dispatch or a count
+        // buffer, a writer, unknown pipeline, ambient pass or long record.
+        let dependency_candidate = dependency_batching() && ordered && args_in_place
+            && batches() > 0 && max == 1 && count.is_none() && kind != DISPATCH
+            && stride <= crate::indirect::batch::SLOT && stride.is_multiple_of(4)
+            && crate::indirect::batch::words(kind).is_some_and(|w| stride >= w * 4)
+            && args.offset(arguments).is_multiple_of(4)
+            && args.offset(arguments).checked_add(u64::from(stride)).is_some_and(|end| end <= u64::from(u32::MAX))
+            && !crate::pipeline::is_builder(self.pipeline as This)
+            && !p.stages.iter().any(|stage| stage.translated().stores || !stage.root_uavs.is_empty() || stage.shader.ambient.is_some());
+        let batch = if dependency_candidate {
+            DEP_BATCH[0].fetch_add(1, Ordering::Relaxed);
+            args.refresh(list, arguments, len);
+            let taken = self.dependency_batched(list, &args, arguments, kind);
+            if taken.is_none() { DEP_BATCH[3].fetch_add(1, Ordering::Relaxed); }
+            taken
+        } else if !ordered && batches() > 0 && max == 1 && count.is_none() {
+            self.dependency_batch = None;
             args.refresh(list, arguments, len);
             self.batched(list, &args, arguments, kind)
         } else {
+            self.dependency_batch = None;
             None
         };
         if batch.is_some() {
@@ -5358,6 +5534,7 @@ impl State {
                 _ => false,
             };
             if !ran {
+                self.dependency_batch = None;
                 why("prepare failed");
                 return false;
             }
@@ -5669,7 +5846,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

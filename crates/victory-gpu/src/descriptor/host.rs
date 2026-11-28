@@ -69,6 +69,24 @@ impl Slots {
         out
     }
 
+    /// One part of a round-robin scan. When `parts` divides 64, the same
+    /// bit mask applies to every word: enumerate only the selected bits.
+    /// Keep the generic predicate for other part counts.
+    fn part(&self, part: u32, parts: u32) -> Vec<u32> {
+        if parts == 0 || part >= parts {
+            return Vec::new();
+        }
+        if 64 % parts != 0 {
+            return self.all(|slot| slot % parts == part);
+        }
+        let mask = (part..64).step_by(parts as usize).fold(0u64, |mask, bit| mask | (1u64 << bit));
+        let mut out = Vec::new();
+        for (n, bits) in self.0.iter().enumerate() {
+            Self::of(n, bits.load(std::sync::atomic::Ordering::Acquire) & mask, &mut out, &|_| true);
+        }
+        out
+    }
+
     /// All of them, and none is left.
     fn take(&self) -> Vec<u32> {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -1172,12 +1190,70 @@ fn host_texture_left_out() {
     });
 }
 
+/// Dense slot storage, adapted from the supplied VIctory-NVIDIA fork's
+/// entries/by_slot design. Keep Waiting intact: in particular, do not
+/// change partial mappings, fingerprints, write generations or hold policy.
+#[derive(Default)]
+struct QueueSlots {
+    entries: Vec<(u32, Waiting)>,
+    by_slot: std::collections::HashMap<u32, usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+impl QueueSlots {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, index: &u32) -> bool {
+        self.by_slot.contains_key(index)
+    }
+
+    fn get(&self, index: &u32) -> Option<&Waiting> {
+        let &pos = self.by_slot.get(index)?;
+        Some(&self.entries[pos].1)
+    }
+
+    fn get_mut(&mut self, index: &u32) -> Option<&mut Waiting> {
+        let &pos = self.by_slot.get(index)?;
+        Some(&mut self.entries[pos].1)
+    }
+
+    fn insert(&mut self, index: u32, waiting: Waiting) {
+        if let Some(&pos) = self.by_slot.get(&index) {
+            self.entries[pos].1 = waiting;
+        } else {
+            let pos = self.entries.len();
+            self.entries.push((index, waiting));
+            self.by_slot.insert(index, pos);
+        }
+    }
+
+    fn remove(&mut self, index: &u32) -> Option<Waiting> {
+        let pos = self.by_slot.remove(index)?;
+        let (removed, waiting) = self.entries.swap_remove(pos);
+        debug_assert_eq!(removed, *index);
+        if let Some(&(moved, _)) = self.entries.get(pos) {
+            *self.by_slot.get_mut(&moved).expect("queued slot has index") = pos;
+        }
+        Some(waiting)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u32, &Waiting)> {
+        self.entries.iter().map(|(index, waiting)| (index, waiting))
+    }
+
+    #[cfg(test)]
+    fn values(&self) -> impl Iterator<Item = &Waiting> {
+        self.entries.iter().map(|(_, waiting)| waiting)
+    }
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
-    slots: std::collections::BTreeMap<u32, Waiting>,
+    slots: QueueSlots,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1228,14 +1304,8 @@ impl TextureQueue {
 
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
-    /// - first the ones looked at before (their memory was not mapped, or
-    ///   only part of it): the look is a query, and memory that has
-    ///   arrived since is what the title streamed in last;
-    /// - then the others, the newest write first and the oldest next, in
-    ///   turns: slot order served the low slots of a backlog of
-    ///   25,000-40,000 while the textures of the shot on screen waited
-    ///   (run 52: 98% of the drawn pixels had no colour texture in the
-    ///   first 3D frames).
+    /// Each round takes one retry, then the newest and oldest first uploads.
+    /// A pass can stop early at its time or byte limit.
     #[cfg(test)]
     fn due(&self, frame: u64, max: usize) -> Vec<(u32, u64)> {
         let (due, _) = self.due_and_census(frame);
@@ -1252,7 +1322,7 @@ impl TextureQueue {
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
-        for (&index, w) in &self.slots {
+        for (&index, w) in self.slots.iter() {
             let again = w.checked.2 != 0;
             if w.mapped > 0 {
                 c[3] += 1;
@@ -1320,23 +1390,168 @@ impl Due {
     /// each when they were taken.
     fn ordered(self, max: usize) -> (Vec<(u32, u64)>, Vec<Option<Checked>>) {
         let Due { mut again, mut fresh } = self;
-        // By the number of the write, counted over the run.
+        let limit = max.min(again.len() + fresh.len());
+        if limit == 0 {
+            return (Vec::new(), Vec::new());
+        }
+        // At most limit retries can be returned even if there are no first uploads.
+        if again.len() > limit {
+            again.select_nth_unstable_by(limit, |a, b| b.2.cmp(&a.2));
+            again.truncate(limit);
+        }
         again.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        // Only the first and last ends can be consumed by the alternating
+        // fresh iterator. Keep enough of each end for the entire budget,
+        // even if every retry is exhausted. Unique write generations make
+        // the selected prefix identical to the full sort.
+        if fresh.len() > limit {
+            let newest = limit.div_ceil(2);
+            let oldest = limit / 2;
+            fresh.select_nth_unstable_by(newest, |a, b| b.2.cmp(&a.2));
+            if oldest != 0 {
+                fresh[newest..].select_nth_unstable_by(oldest, |a, b| a.2.cmp(&b.2));
+            }
+            fresh.truncate(limit);
+        }
         fresh.sort_unstable_by(|a, b| b.2.cmp(&a.2));
-        let mut order: Vec<(u32, u64)> = again.iter().map(|&(_, index, write, _)| (index, write)).collect();
-        let mut known: Vec<Option<Checked>> = again.iter().map(|a| a.3).collect();
-        let (mut new, mut old) = (0, fresh.len());
-        while new < old && order.len() < max {
-            order.push((fresh[new].1, fresh[new].2));
-            new += 1;
-            if new < old && order.len() < max {
-                old -= 1;
-                order.push((fresh[old].1, fresh[old].2));
+        let mut retries = again.into_iter();
+        let mut first_uploads = fresh.into_iter();
+        let mut order = Vec::with_capacity(limit);
+        let mut known = Vec::with_capacity(limit);
+        while order.len() < limit {
+            if let Some((_, index, write, checked)) = retries.next() {
+                order.push((index, write));
+                known.push(checked);
+            }
+            if order.len() < limit && let Some((_, index, write)) = first_uploads.next() {
+                order.push((index, write));
+                known.push(None);
+            }
+            if order.len() < limit && let Some((_, index, write)) = first_uploads.next_back() {
+                order.push((index, write));
+                known.push(None);
             }
         }
-        order.truncate(max);
-        known.resize(order.len(), None);
         (order, known)
+    }
+}
+
+#[cfg(test)]
+mod due_order_tests {
+    use super::{Due, QueueSlots, Waiting};
+
+    #[test]
+    fn dense_slots_match_tree_after_replacements_and_swaps() {
+        let mut dense = QueueSlots::default();
+        let mut tree = std::collections::BTreeMap::new();
+        let mut rng = 17u64;
+        for write in 1..=20000u64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let index = ((rng >> 32) % 251) as u32;
+            let waiting = Waiting {
+                due: write + 3, written: write, write, looks: (rng & 7) as u8,
+                mapped: rng & 255, checked: (write, 4, rng, 1, write),
+            };
+            match rng % 4 {
+                0 => assert_eq!(dense.remove(&index), tree.remove(&index)),
+                1 => {
+                    if let Some(w) = dense.get_mut(&index) { w.looks = 99; }
+                    if let Some(w) = tree.get_mut(&index) { w.looks = 99; }
+                }
+                _ => { dense.insert(index, waiting); tree.insert(index, waiting); }
+            }
+            assert_eq!(dense.get(&index), tree.get(&index));
+            assert_eq!(dense.len(), tree.len());
+            assert_eq!(dense.contains_key(&index), tree.contains_key(&index));
+            let observed: std::collections::BTreeMap<_, _> =
+                dense.iter().map(|(&i, &w)| (i, w)).collect();
+            assert_eq!(observed, tree);
+        }
+    }
+
+    #[test]
+    fn partial_fresh_selection_matches_original_alternating_order() {
+        for retries in 0..35u32 {
+            for fresh in 0..35u32 {
+                for budget in 0..40usize {
+                    let mut due = Due::default();
+                    let mut retry_ref = std::collections::VecDeque::new();
+                    let mut fresh_ref = std::collections::VecDeque::new();
+                    for slot in (0..retries).rev() {
+                        let write = u64::from(slot) * 2 + 1;
+                        due.again.push((0, slot, write, None));
+                        retry_ref.push_back((slot, write));
+                    }
+                    for slot in (0..fresh).rev() {
+                        let index = retries + slot;
+                        let write = u64::from(slot) * 2 + 2;
+                        due.fresh.push((0, index, write));
+                        fresh_ref.push_back((index, write));
+                    }
+                    // Scramble insertion order, as swap_remove can do.
+                    if !due.fresh.is_empty() {
+                        due.fresh.rotate_left((retries as usize) % fresh as usize);
+                    }
+                    let mut expected = Vec::new();
+                    while expected.len() < budget && !(retry_ref.is_empty() && fresh_ref.is_empty()) {
+                        if let Some(v) = retry_ref.pop_front() { expected.push(v); }
+                        if expected.len() < budget && let Some(v) = fresh_ref.pop_front() { expected.push(v); }
+                        if expected.len() < budget && let Some(v) = fresh_ref.pop_back() { expected.push(v); }
+                    }
+                    assert_eq!(due.ordered(budget).0, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn budgeted_prefix_serves_new_textures_with_retries() {
+        let mut due = Due::default();
+        for slot in 0..5000u32 {
+            let write = u64::from(slot);
+            due.again.push((0, slot, write, Some((0, 0, write + 1, 0, 0))));
+        }
+        for slot in 5000..10000u32 {
+            due.fresh.push((0, slot, u64::from(slot)));
+        }
+        let (order, checked) = due.ordered(4096);
+        assert_eq!(order.len(), 4096);
+        assert_eq!(checked.len(), order.len());
+        for (i, (&(slot, write), saved)) in order.iter().zip(&checked).enumerate() {
+            let round = (i / 3) as u32;
+            let expected = match i % 3 {
+                0 => 4999 - round,
+                1 => 9999 - round,
+                _ => 5000 + round,
+            };
+            assert_eq!((slot, write), (expected, u64::from(expected)));
+            assert_eq!(*saved, (i % 3 == 0).then_some((0, 0, write + 1, 0, 0)));
+        }
+    }
+
+    #[test]
+    fn short_queues_drain_without_losing_or_repeating_slots() {
+        for retry_count in 0..6u32 {
+            for fresh_count in 0..6u32 {
+                for limit in 0..13 {
+                    let mut due = Due::default();
+                    for slot in 0..retry_count {
+                        due.again.push((0, slot, u64::from(slot), None));
+                    }
+                    for slot in retry_count..retry_count + fresh_count {
+                        due.fresh.push((0, slot, u64::from(slot)));
+                    }
+                    let (mut order, known) = due.ordered(limit);
+                    let expected = limit.min((retry_count + fresh_count) as usize);
+                    assert_eq!(known, vec![None; expected]);
+                    assert_eq!(order.len(), expected);
+                    order.sort_unstable();
+                    order.dedup();
+                    assert_eq!(order.len(), expected);
+                    assert!(order.iter().all(|&(s, w)| s < retry_count + fresh_count && u64::from(s) == w));
+                }
+            }
+        }
     }
 }
 
@@ -2384,12 +2599,17 @@ impl HostHeap {
     /// (`crate::resource::card_accounting`).
     pub(crate) fn texture_slots_all_due(&self, frame: u64) -> Vec<(u32, bool)> {
         let textures = self.queue(super::queue_site::OTHER);
-        textures
+        let mut due: Vec<_> = textures
             .slots
             .iter()
             .filter(|(_, w)| w.due <= frame)
             .map(|(&index, w)| (index, w.mapped > 0 || w.checked.2 != 0))
-            .collect()
+            .collect();
+        drop(textures);
+        // The diagnostic caller deduplicates textures by address: preserve
+        // the original BTreeMap slot order, without sorting under its lock.
+        due.sort_unstable_by_key(|entry| entry.0);
+        due
     }
 
     /// The texture view of title slot `index` (as handed out with `write`)
@@ -3280,7 +3500,7 @@ impl HostHeap {
     /// Of [`HostHeap::buffer_slots`], those of one of `parts` parts: every
     /// slot is in the same part each time.
     pub(crate) fn buffer_slots_of(&self, part: u32, parts: u32) -> Vec<u32> {
-        self.buffers.all(|slot| slot % parts == part)
+        self.buffers.part(part, parts)
     }
 
     /// The title slots whose buffer view was written, or went, since the
@@ -4055,12 +4275,25 @@ impl HostHeap {
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
+    /// resource. A buffer view's slot must show the host copy refreshed for it.
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let shown = self.kept_in(index)?;
         Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+    }
+
+    /// On a mismatch, obtain the existing backing copy under the same slot
+    /// lock as mirror(). Recheck the record: a concurrent descriptor rewrite
+    /// must not be interpreted as a different copy of the original view.
+    pub(crate) fn bound_buffer_copy(
+        &self, index: u32, view: &View, address: u64, len: u64,
+    ) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        let _made = self.made.lock(index);
+        let key = self.made.get(index)?;
+        if key == 0 || view_at(key as u32, (key >> 32) as u32).as_ref() != Some(view) {
+            return None;
+        }
+        let resource = self.kept_in(index)?;
+        crate::shadow::registered_bound_copy(&resource, address, len)
     }
 
     /// What the queue of textures picked by index knows of title slot
@@ -4565,7 +4798,7 @@ fn buffer_srv(
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staged_raw_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -4689,7 +4922,7 @@ fn buffer_uav(
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
                 shadow.buffer.GetGPUVirtualAddress() + first * 4
             };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
+            if by > 0 && !(is_cpu_staged_raw_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -6150,7 +6383,7 @@ mod tests {
     }
 
     /// The queue of textures picked by index serves the slots looked at
-    /// before first, then the newest write and the oldest in turns; a
+    /// before alongside the newest and oldest first uploads; a
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
@@ -6539,6 +6772,24 @@ mod tests {
         assert!(set.take().is_empty());
     }
 
+    #[test]
+    fn round_robin_slot_mask_matches_original_predicate() {
+        let set = Slots::new(211);
+        for slot in 0..211 {
+            if slot % 3 != 0 || slot % 11 == 0 {
+                set.put(slot);
+            }
+        }
+        for parts in 1..=70 {
+            for part in 0..parts {
+                assert_eq!(set.part(part, parts), set.all(|slot| slot % parts == part));
+            }
+            assert!(set.part(parts, parts).is_empty());
+        }
+        assert!(set.part(0, 0).is_empty());
+        assert_eq!(set.part(0, 1), set.all(|_| true));
+    }
+
     /// A slot a draw read through a table leaves the queue; the title's
     /// next write of it waits for its draw, and is due after the grace
     /// frames if none reads it.
@@ -6922,6 +7173,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            LIST_RAW_RANGE.with(|range| range.set((start, start + step * Self::SLOTS as usize, step)));
             Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
         }
     }
@@ -6934,6 +7186,29 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+    // Independent of LIST_VIEWS: make_listed holds a mutable borrow while
+    // creating the descriptors. Only handles in this private CPU heap qualify.
+    static LIST_RAW_RANGE: std::cell::Cell<(usize, usize, usize)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// Wave 11 idea from RAZDA4A-XEN (GPL-3.0-or-later): allow the existing
+/// AMD descriptor fix in ListViews' private staging heap too. Keep the
+/// original path untouched and make the new path explicitly opt-in.
+fn is_cpu_staged_raw_slot(at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    if staged(false, 1).is_some_and(|s| s.ptr == at.ptr) {
+        return true;
+    }
+    let (start, end, step) = LIST_RAW_RANGE.with(std::cell::Cell::get);
+    if step == 0 || at.ptr < start || at.ptr >= end || (at.ptr - start) % step != 0 {
+        return false;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let requested = std::env::var("VICTORY_LIST_RAW_FIX").is_ok_and(|v| v == "1");
+        let enabled = requested && host().is_some_and(|h| crate::indirect::amd(&h.device));
+        tracing::info!(requested, enabled, "UMBRA list raw view fix (VICTORY_LIST_RAW_FIX)");
+        enabled
+    })
 }
 
 /// The view the record `words` names, as this thread made it for `recording`.

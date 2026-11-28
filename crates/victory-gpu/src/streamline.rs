@@ -645,19 +645,6 @@ fn wide(path: &Path) -> Vec<u16> {
 /// The adapter a device made with no adapter named is on (the first), its
 /// name and LUID.
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
-    match victory_shader::emit::host::selected_adapter() {
-        Ok(Some(adapter)) => {
-            // SAFETY: an owned, enumerated adapter.
-            let desc = unsafe { adapter.GetDesc1() }.ok()?;
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            return Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid));
-        }
-        Ok(None) => {}
-        Err(why) => {
-            tracing::error!("UMBRA_V19: {why}");
-            return None;
-        }
-    }
     // SAFETY: plain DXGI queries.
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;

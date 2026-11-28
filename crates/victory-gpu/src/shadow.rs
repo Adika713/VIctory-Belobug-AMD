@@ -91,6 +91,8 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     // Reservation for an actual device-local by-address buffer.
     address_local: Option<AddressBudget>,
+    // By-address arenas use a separate reservation from loose draw windows.
+    address_span: bool,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -320,6 +322,7 @@ pub(crate) fn card_room_kept() -> u64 {
     // play-1125-0127: 1,453 passes refused, the ground and people black).
     const SEEN: u64 = 1 << 30;
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+        .saturating_add(window_room_kept())
 }
 
 /// The copies in the card's memory.
@@ -355,7 +358,7 @@ pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
-        + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + window_span_bytes()
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)
 }
 
@@ -368,9 +371,19 @@ pub(crate) fn card_stats() -> [u64; 10] {
     }
     out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
-        + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
+        + window_span_bytes()
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
     out[9] = CARD_BYTES[1].load(Ordering::Relaxed);
+    if split_window_budget() {
+        tracing::info!(
+            windows_mib = WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+            window_cap_mib = window_card_most() >> 20,
+            address_span_mib = ADDRESS_SPAN_BYTES.load(Ordering::Relaxed) >> 20,
+            address_local_mib = address_local_bytes() >> 20,
+            reserved_window_mib = window_room_kept() >> 20,
+            "UMBRA split window budget"
+        );
+    }
     out
 }
 
@@ -518,6 +531,29 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+// The by-address GPU virtual-memory arenas have their own admission limit.
+// Even their host-memory fallback previously consumed the loose-window cap.
+static ADDRESS_SPAN_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn split_window_budget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UMBRA_MEMORY_LAYOUT").is_some_and(|v| v == "1"))
+}
+
+fn window_span_total(windows: u64, addresses: u64, split: bool) -> u64 {
+    if split { windows.saturating_add(addresses) } else { windows }
+}
+
+fn window_span_bytes() -> u64 {
+    window_span_total(WINDOW_CARD_BYTES.load(Ordering::Relaxed), ADDRESS_SPAN_BYTES.load(Ordering::Relaxed), split_window_budget())
+}
+
+// Leave room for loose draw windows before the streaming texture queue
+// fills the adapter. The existing DXGI usage admission check still applies.
+fn window_room_kept() -> u64 {
+    if !split_window_budget() || !cards() { return 0; }
+    window_card_most().min(1024 << 20).saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed))
+}
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
@@ -601,8 +637,9 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    let tenths = if split_window_budget() { 9 } else { 8 };
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used.saturating_add(size) > budget / 10 * tenths
     {
         return None;
     }
@@ -1098,9 +1135,31 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
     out
 }
 
+/// Same ranges as `outside`, relative to `from`, but the exclusions have
+/// already been sorted for the whole landing. Reuse the output allocation.
+fn landing_parts(from: usize, to: usize, skip: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    let mut at = from;
+    for &(a, b) in skip {
+        if b <= at {
+            continue;
+        }
+        if a >= to {
+            break;
+        }
+        if a > at {
+            out.push((at - from, a - from));
+        }
+        at = at.max(b);
+    }
+    if at < to {
+        out.push((at - from, to - from));
+    }
+}
+
 #[cfg(test)]
 mod relay_tests {
-    use super::{Flights, changed_runs, merge_piece, outside};
+    use super::{Flights, changed_runs, landing_parts, merge_piece, outside};
 
     /// A range two flights declared is free only when both are done, in
     /// either order; a submission that declares it many times counts once.
@@ -1165,6 +1224,26 @@ mod relay_tests {
         assert_eq!(outside(10, 50, vec![(0, 10), (50, 60)]), vec![(10, 50)]);
         assert_eq!(outside(10, 50, vec![(30, 35), (0, 12), (34, 40), (48, 99)]), vec![(12, 30), (40, 48)]);
         assert_eq!(outside(10, 50, vec![(0, 99)]), vec![]);
+    }
+
+    #[test]
+    fn landing_parts_match_per_piece_exclusions() {
+        let mut scratch = Vec::new();
+        let cases = [vec![], vec![(0, 12), (30, 35), (34, 40), (48, 99)],
+            vec![(0, 99)], vec![(5, 8), (10, 12), (12, 14), (50, 60)],
+            vec![(9, 18), (10, 13), (17, 22), (22, 24)]];
+        for mut skip in cases {
+            skip.sort_unstable();
+            for from in 0..64 {
+                for to in from + 1..=65 {
+                    let near = skip.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+                    let expected: Vec<_> = outside(from, to, near).into_iter()
+                        .map(|(a, b)| (a - from, b - from)).collect();
+                    landing_parts(from, to, &skip, &mut scratch);
+                    assert_eq!(scratch, expected, "{from}..{to}, {skip:?}");
+                }
+            }
+        }
     }
 
     /// A model of a copy in the PC's memory under the relay: the card
@@ -2369,6 +2448,124 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     runs
 }
 
+#[cfg(test)]
+#[test]
+fn wave13_fused_words_match_original() {
+    let mut seed = 0x1234_5678u32;
+    for n in [1usize, 4, 31, 32, 127, 128, 129, 256, 4096, 65536] {
+        for at in 0..4 {
+            let mut a = vec![0u8; n];
+            let mut b = a.clone();
+            for i in 0..n {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                a[i] = (seed >> 24) as u8;
+                b[i] = if seed & 7 == 0 { a[i] ^ 1 } else { a[i] };
+            }
+            let expected = word_runs(at, &a, &b);
+            let actual = word_runs_put(at, &a, &mut b);
+            assert_eq!(actual, expected);
+            assert_eq!(a, b);
+        }
+    }
+}
+
+fn wave13_simd() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("VICTORY_UMBRA_WAVE13_SIMD").is_some_and(|v| v == "1");
+        tracing::info!(enabled, "UMBRA Wave13 fused dirty words");
+        enabled
+    })
+}
+
+/// [`word_runs`], and every 32-byte block of `held` in which a word differs
+/// takes `title`'s bytes (the words of the tail that differ, one by one):
+/// `held` is `title` afterwards.
+fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    #[cfg(target_arch = "x86_64")]
+    if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has AVX2, and the lengths are the same.
+        return unsafe { word_runs_put_avx2(title, held) };
+    }
+    let runs = dword_runs(at, title, held, 0);
+    for &(r, m) in &runs {
+        held[r..r + m].copy_from_slice(&title[r..r + m]);
+    }
+    runs
+}
+
+/// # Safety
+/// AVX2, and two slices of one length, whole words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, n)) if *a + *n == from => *n += len,
+        _ => {
+            if runs.is_empty() {
+                runs.reserve(64);
+            }
+            runs.push((from, len));
+        }
+    };
+    let n = title.len();
+    let ones = _mm256_set1_epi32(-1);
+    let mut i = 0;
+    while i + 128 <= n {
+        // SAFETY: inside both slices (`i + 128 <= n`).
+        unsafe {
+            let tp = title.as_ptr().add(i);
+            let hp = held.as_mut_ptr().add(i);
+            let now0 = _mm256_loadu_si256(tp.cast());
+            let now1 = _mm256_loadu_si256(tp.add(32).cast());
+            let now2 = _mm256_loadu_si256(tp.add(64).cast());
+            let now3 = _mm256_loadu_si256(tp.add(96).cast());
+
+            let eq0 = _mm256_cmpeq_epi32(now0, _mm256_loadu_si256(hp.cast()));
+            let eq1 = _mm256_cmpeq_epi32(now1, _mm256_loadu_si256(hp.add(32).cast()));
+            let eq2 = _mm256_cmpeq_epi32(now2, _mm256_loadu_si256(hp.add(64).cast()));
+            let eq3 = _mm256_cmpeq_epi32(now3, _mm256_loadu_si256(hp.add(96).cast()));
+
+            let all_eq = _mm256_and_si256(_mm256_and_si256(eq0, eq1), _mm256_and_si256(eq2, eq3));
+            if _mm256_testc_si256(all_eq, ones) == 0 {
+                let m0 = !_mm256_movemask_ps(_mm256_castsi256_ps(eq0)) as u8;
+                let m1 = !_mm256_movemask_ps(_mm256_castsi256_ps(eq1)) as u8;
+                let m2 = !_mm256_movemask_ps(_mm256_castsi256_ps(eq2)) as u8;
+                let m3 = !_mm256_movemask_ps(_mm256_castsi256_ps(eq3)) as u8;
+                if m0 != 0 { _mm256_storeu_si256(hp.cast(), now0); }
+                if m1 != 0 { _mm256_storeu_si256(hp.add(32).cast(), now1); }
+                if m2 != 0 { _mm256_storeu_si256(hp.add(64).cast(), now2); }
+                if m3 != 0 { _mm256_storeu_si256(hp.add(96).cast(), now3); }
+
+                let mut differ = u32::from(m0)
+                    | (u32::from(m1) << 8)
+                    | (u32::from(m2) << 16)
+                    | (u32::from(m3) << 24);
+                while differ != 0 {
+                    let first = differ.trailing_zeros();
+                    let count = (differ >> first).trailing_ones();
+                    push(i + 4 * first as usize, 4 * count as usize);
+                    if first + count >= 32 {
+                        break;
+                    }
+                    differ &= u32::MAX << (first + count);
+                }
+            }
+        }
+        i += 128;
+    }
+    while i + 4 <= n {
+        if title[i..i + 4] != held[i..i + 4] {
+            held[i..i + 4].copy_from_slice(&title[i..i + 4]);
+            push(i, 4);
+        }
+        i += 4;
+    }
+    runs
+}
+
 /// Whether the pages of [`Shadow::merge_under_writes`] are compared on several
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
@@ -2701,8 +2898,13 @@ impl Drop for Shadow {
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
+            if self.address_span {
+                ADDRESS_SPAN_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+            }
             if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                if !self.address_span || !split_window_budget() {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
@@ -3196,6 +3398,7 @@ impl Shadow {
             },
             card: None,
             address_local: None,
+            address_span: false,
             window: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
@@ -3888,9 +4091,21 @@ impl Shadow {
             if self.card.is_some() {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
-                let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
-                let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
+                let words = crate::host::words_under();
+                let most = (n / 260 + 1) as i64;
+                let fused = words && wave13_simd() && !crate::host::upcheck::on()
+                    && at % 4 == 0 && lo % 4 == 0 && n % 4 == 0
+                    && left.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                        |remaining| (remaining >= most).then(|| remaining - most)).is_ok();
+                let runs = if fused { word_runs_put(lo, title, held) }
+                    else if words { word_runs(lo, title, held) } else { changed_runs(title, held) };
+                let own = |&&(r, m): &&(usize, usize)| !words || !crate::host::goes_as_words(at + r, m);
                 let copies = runs.iter().filter(own).count() as i64;
+                if fused {
+                    debug_assert!(copies <= most);
+                    left.fetch_add(most - copies, Ordering::Relaxed);
+                    return Ok(Some(runs));
+                }
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                     return Err(());
                 }
@@ -4287,9 +4502,12 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let fused = !whole && was.is_none() && wave13_simd();
+                let runs = if whole { vec![(0, n)] }
+                    else if fused { word_runs_put(at, title, held) }
+                    else { word_runs(at, held, title) };
                 for &(a, len) in &runs {
-                    held[a..a + len].copy_from_slice(&title[a..a + len]);
+                    if !fused { held[a..a + len].copy_from_slice(&title[a..a + len]); }
                     self.changed(at - start + a, at - start + a + len);
                 }
                 self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
@@ -4726,20 +4944,34 @@ impl Shadow {
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
         let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        let skip: Vec<(usize, usize)> = {
+        let mut skip: Vec<(usize, usize)> = {
             let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
             let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
             let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
             sent.near(fetched_after, from, to, &mut skip);
             skip
         };
+        static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let fast = *FAST.get_or_init(|| {
+            let enabled = std::env::var_os("VICTORY_UMBRA_COPYBACK_RANGES").is_none_or(|v| v != "0");
+            tracing::info!(enabled, "UMBRA copy-back range reuse (VICTORY_UMBRA_COPYBACK_RANGES)");
+            enabled
+        });
+        if fast {
+            skip.sort_unstable();
+        }
+        let mut parts = Vec::new();
         let mut put = 0;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
-            let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            if fast {
+                landing_parts(lo, hi, &skip, &mut parts);
+            } else {
+                let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+                parts = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            }
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
@@ -5145,6 +5377,64 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, false)
 }
 
+/// Match the entire requested interval, without overflowing either endpoint.
+fn bound_contains(start: u64, width: u64, address: u64, len: u64) -> bool {
+    len != 0 && address.checked_sub(start).is_some_and(|at| {
+        at < width && len <= width - at && address.checked_add(len).is_some()
+    })
+}
+
+/// Resolve a descriptor's existing resource, not another allocation at the
+/// same title address. Only consult live copy registries: no allocations,
+/// descriptor writes, or revival of copies already retired from the registries.
+/// Rare mismatch path only. Multiple distinct matching Shadows are ambiguous.
+pub(crate) fn registered_bound_copy(
+    buffer: &ID3D12Resource, address: u64, len: u64,
+) -> Option<Arc<Shadow>> {
+    use windows::core::Interface;
+    let mut found: Option<Arc<Shadow>> = None;
+    let mut ambiguous = false;
+    let mut check = |shadow: &Arc<Shadow>| {
+        if Interface::as_raw(&shadow.buffer) != Interface::as_raw(buffer)
+            || !bound_contains(shadow.start, shadow.len, address, len)
+        {
+            return;
+        }
+        if let Some(old) = &found {
+            if !Arc::ptr_eq(old, shadow) { ambiguous = true; }
+        } else {
+            found = Some(shadow.clone());
+        }
+    };
+    {
+        let map = buffers_read();
+        for (_, entry) in map.range(..=(address, usize::MAX)) {
+            if let Some(shadow) = &entry.shadow { check(shadow); }
+        }
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (_, shadow) in map.range(..=(address, u64::MAX)) { check(shadow); }
+    }
+    {
+        let map = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, (shadow, _)) in map.1.range(..=(address, u64::MAX)) { check(shadow); }
+    }
+    if ambiguous { None } else { found }
+}
+
+#[cfg(test)]
+#[test]
+fn descriptor_bound_span_checks() {
+    assert!(bound_contains(100, 20, 100, 20));
+    assert!(bound_contains(100, 20, 119, 1));
+    assert!(!bound_contains(100, 20, 99, 1));
+    assert!(!bound_contains(100, 20, 120, 1));
+    assert!(!bound_contains(100, 20, 119, 2));
+    assert!(!bound_contains(100, 20, 100, 0));
+    assert!(!bound_contains(u64::MAX - 3, 8, u64::MAX - 1, 4));
+}
+
 /// As [`find`], for an ask that is done with the copy when its list has
 /// run (a draw's vertex and index buffers, indirect arguments): outside
 /// buffer objects it takes a window that is there already and holds the
@@ -5489,6 +5779,16 @@ mod address_budget_tests {
     use super::*;
 
     #[test]
+    fn separate_window_budget_preserves_total_mirror_accounting() {
+        let mib = 1 << 20;
+        let address = 1856 * mib;
+        let geometry = 512 * mib;
+        assert_eq!(window_span_total(address + geometry, address, false), address + geometry);
+        assert_eq!(window_span_total(geometry, address, true), address + geometry);
+        assert_eq!(window_span_total(0, address, true), address);
+    }
+
+    #[test]
     fn address_budget_refunds_rejected_and_failed_allocations() {
         static USED: AtomicU64 = AtomicU64::new(0);
         let held = AddressBudget::reserve(&USED, 64, 128).unwrap();
@@ -5556,13 +5856,18 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
-    // (Counted down with the windows' on the card when it goes.)
-    WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    // Count the logical span even if its GPU-side allocation fell back to RAM.
+    // In the opt-in layout it must not consume the loose geometry-window cap.
+    ADDRESS_SPAN_BYTES.fetch_add(len, Ordering::Relaxed);
+    if !split_window_budget() {
+        WINDOW_CARD_BYTES.fetch_add(len, Ordering::Relaxed);
+    }
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.address_local = reservation;
+    shadow.address_span = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
@@ -5601,27 +5906,30 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
-    // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    // Use exactly the same key selection for hits and misses. Fine grids
+    // and tails previously took the exclusive lock even for existing windows.
+    let select = |map: &BTreeMap<(u64, u64), Arc<Shadow>>| {
+        if unsized_ask && tails() {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
+        } else if any && fine() && !unsized_ask {
+            let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
+            holder(there, address, end).unwrap_or(named)
+        } else {
+            named
+        }
+    };
+    if split_window_budget() || (!(unsized_ask && tails()) && !(any && fine() && !unsized_ask)) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        if let Some(shadow) = map.get(&select(&map)) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
+    // A creator or sweep may have changed the table after the shared lock.
+    // Recompute the selected key under the exclusive lock before allocation.
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
-    } else if any && fine() && !unsized_ask {
-        // The windows that begin in the ask's cell at or below the ask (one
-        // that begins in a cell below and reaches this far is passed over:
-        // the ask then makes its own).
-        let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
-        holder(there, address, end).unwrap_or(named)
-    } else {
-        named
-    };
+    let (start, len) = select(&map);
     if let Some(shadow) = map.get(&(start, len)) {
         note(shadow);
         return Some(shadow.clone());

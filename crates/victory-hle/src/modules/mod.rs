@@ -9,6 +9,8 @@
 //! `xaudio2`, `xstore` stubs.
 
 #[cfg(windows)]
+pub mod affinity;
+#[cfg(windows)]
 pub mod apu;
 pub mod audio;
 pub mod bink;
@@ -58,6 +60,8 @@ pub(crate) fn all() -> Vec<HleModule> {
         dsp::module(),
         xg::module(),
     ];
+    #[cfg(windows)]
+    all.push(affinity::module());
     #[cfg(windows)]
     all.push(apu::module());
     #[cfg(windows)]

@@ -62,50 +62,6 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
-/// Explicit adapter selection shared by the runtime, shader tools and Streamline.
-/// No selector means the original Windows default device. Do not silently
-/// substitute another adapter for an explicit selection.
-pub fn selected_adapter() -> Result<Option<IDXGIAdapter1>, String> {
-    let Ok(name) = std::env::var("VICTORY_ADAPTER") else { return Ok(None) };
-    let name = name.trim();
-    if name.is_empty() { return Ok(None); }
-    // SAFETY: DXGI enumeration only; returned interface is owned.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().map_err(err)?;
-        let mut selected = None;
-        for i in 0.. {
-            let adapter = match factory.EnumAdapters1(i) {
-                Ok(adapter) => adapter,
-                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
-                Err(e) => return Err(err(e)),
-            };
-            let desc = adapter.GetDesc1().map_err(err)?;
-            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 { continue; }
-            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-            let actual = String::from_utf16_lossy(&desc.Description[..len]);
-            if adapter_name_matches(&actual, name) {
-                if selected.is_some() {
-                    return Err(format!("More than one DXGI adapter has the name {name}; select the Windows default instead"));
-                }
-                selected = Some(adapter);
-            }
-        }
-        selected.map(Some).ok_or_else(|| format!("Selected DXGI adapter not found: {name}"))
-    }
-}
-
-fn adapter_name_matches(actual: &str, requested: &str) -> bool {
-    actual.trim().eq_ignore_ascii_case(requested.trim())
-}
-
-#[cfg(test)]
-#[test]
-fn explicit_adapter_name_is_exact() {
-    assert!(adapter_name_matches("NVIDIA GeForce RTX 4070", " nvidia geforce rtx 4070 "));
-    assert!(!adapter_name_matches("NVIDIA GeForce RTX 4070 Ti", "NVIDIA GeForce RTX 4070"));
-    assert!(!adapter_name_matches("AMD Radeon RX 9060 XT", "NVIDIA GeForce RTX 4070"));
-}
-
 impl Host {
     /// The default adapter, or WARP with `warp` (or `VICTORY_WARP=1`).
     pub fn new(warp: bool) -> Result<Self, String> {
@@ -129,11 +85,7 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                if let Some(adapter) = selected_adapter()? {
-                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                } else {
-                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                }
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device (a hosted test runner,
                 // whose first adapter is a display stub that cannot make a

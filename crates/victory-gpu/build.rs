@@ -16,6 +16,15 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    // An explicit build-time choice: never switch allocators mid-process.
+    println!("cargo:rerun-if-env-changed=UMBRA_MIMALLOC");
+    println!("cargo:rustc-check-cfg=cfg(umbra_mimalloc)");
+    if std::env::var("UMBRA_MIMALLOC").as_deref() == Ok("1") {
+        assert_eq!(std::env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("windows"));
+        assert_eq!(std::env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64"));
+        assert!(std::env::var_os("CARGO_FEATURE_DIAGNOSTICS").is_some(), "UMBRA_MIMALLOC requires diagnostics");
+        println!("cargo:rustc-cfg=umbra_mimalloc");
+    }
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");

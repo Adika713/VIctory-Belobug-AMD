@@ -76,3 +76,42 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# UMBRA Blackshift
+target/
+node_modules/
+__pycache__/
+*.pyc
+*.bak
+*.log
+*.dmp
+*.patch
+
+# Local backups and dependencies
+/.umbra-*/
+/umbra_dll_backups/
+/dependencies/
+/umbra_launcher/dependencies/
+
+# Private files and local diagnostics
+/umbra_launcher/*.pdf
+/umbra_launcher/*.xlsx
+/umbra_launcher/actions/
+/umbra_launcher/UMBRA_*probe*.py
+/umbra_launcher/UMBRA_group*.py
+/umbra_launcher/UMBRA_action_compare.py
+/umbra_launcher/UMBRA_export_action_names_PyGhidra.py
+/umbra_launcher/launcherOLD.py
+/umbra_launcher/settings.json
+/umbra_launcher/config.json
+
+# Credentials
+.env
+.env.*
+*.pem
+*.key
+
+# Local obsolete launcher and publish helper
+/umbra_launcher/launcher_english.py
+/UMBRA-Prepare-Publish.py
+/UMBRA-Prepare-Publish-V2.py

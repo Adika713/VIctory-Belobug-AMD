@@ -40,6 +40,25 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 // Upload heaps live in host memory; never restore their budget from the
 // texture pool's VRAM retention policy on the next allocation.
 static STAGING_SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+// Host-memory pools are independently bounded; never consume GPU_UPLOAD heaps.
+static BUFFER_SPARES: AtomicUsize = AtomicUsize::new(1);
+const BUFFER_BLOCK_LIMIT: usize = 4;
+const BUFFER_MAX: u64 = 4 << 20;
+static CPU_UPLOADS: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_retention(1, &BUFFER_SPARES));
+static CPU_SHARED: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::with_retention(1, &BUFFER_SPARES));
+static BUFFER_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static BUFFER_HITS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static BUFFER_HEAPS: AtomicU64 = AtomicU64::new(0);
+
+fn buffer_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("VICTORY_UMBRA_WAVE13_POOL").is_some_and(|v| v == "1");
+        tracing::info!(enabled, block_mb = BLOCK >> 20, max_blocks_per_kind = BUFFER_BLOCK_LIMIT,
+            "UMBRA Wave13 CPU buffer pool");
+        enabled
+    })
+}
 
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
@@ -50,6 +69,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     SPARES.store(limit, Ordering::Relaxed);
     let staging_limit = staging_spares(limit, pressure, crate::residency::critical_commit(), crate::residency::limited_host_ram());
     STAGING_SPARES.store(staging_limit, Ordering::Relaxed);
+    let buffer_limit = usize::from(!pressure && !crate::residency::critical_commit());
+    BUFFER_SPARES.store(buffer_limit, Ordering::Relaxed);
+    if buffer_pool_on() {
+        for pool in [&CPU_UPLOADS, &CPU_SHARED] {
+            if let Ok(mut pool) = pool.try_lock() {
+                pool.reclaim(now(), buffer_limit, true);
+            }
+        }
+    }
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!(texture_spares = limit, staging_spares = staging_limit,
         "UMBRA_POOL_V11: separate host staging budget and checked placement"));
@@ -203,6 +231,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Reserved bytes, including pieces still resting and not reusable yet.
+    unavailable: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -216,7 +246,7 @@ impl<B: Clone> Pool<B> {
     }
 
     const fn with_retention(most: usize, retention: &'static AtomicUsize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retention, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), unavailable: 0, spare: 0, most, retention, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -268,6 +298,7 @@ impl<B: Clone> Pool<B> {
                 (i, self.blocks[i].as_mut()?.free.take(len, align)?)
             }
         };
+        self.unavailable += len;
         if ripe.ahead > 0 {
             if !ripe.is(self.blocks[i].as_ref()?) {
                 let n = UNRIPE.fetch_add(1, Ordering::Relaxed) + 1;
@@ -329,6 +360,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                self.unavailable -= piece.len;
                 any |= block.free.whole(BLOCK);
             }
         }
@@ -351,6 +383,12 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// Aggregate reusable bytes, not a guarantee of contiguous space.
+    fn reusable_bytes(&mut self, now: u64) -> u64 {
+        self.rested(now);
+        (self.blocks() as u64 * BLOCK).saturating_sub(self.unavailable)
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -366,13 +404,11 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Bytes of the pieces textures hold now.
-static HELD: AtomicU64 = AtomicU64::new(0);
-
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Bytes in texture blocks that can actually be reused now. A piece in the
+/// retirement delay (or reserved before CreatePlacedResource succeeds) is
+/// not available to a new texture yet.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    lock(&TEXTURES).reusable_bytes(now())
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -429,6 +465,7 @@ struct Reclaim {
     methods: &'static [*const (); 3],
     references: AtomicU32,
     piece: Piece,
+    owner: &'static Mutex<Pool<ID3D12Heap>>,
 }
 
 struct Methods([*const (); 3]);
@@ -465,8 +502,7 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
-            lock(&TEXTURES).give(gone.piece, now());
+            lock(gone.owner).give(gone.piece, now());
         }
         left
     }
@@ -635,8 +671,12 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
+    give_back_to(texture, piece, &TEXTURES);
+}
+
+fn give_back_to(texture: &ID3D12Resource, piece: Piece, owner: &'static Mutex<Pool<ID3D12Heap>>) {
     const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, owner }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -723,7 +763,6 @@ pub(crate) unsafe fn texture(
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
@@ -754,6 +793,91 @@ pub(crate) unsafe fn texture(
     }
 }
 
+/// Host upload or write-back buffer. Native GPU_UPLOAD is deliberately excluded.
+/// As with the texture pool, callers retain the resource until GPU completion;
+/// the COM lifetime callback and the existing REST delay separate uses of an
+/// overlapping range into different completed submissions.
+/// Based on VIctory-NVIDIA pool.rs CPU-buffer suballocation; UMBRA bounds growth.
+pub(crate) fn cpu_buffer(device: &ID3D12Device, shared: bool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !buffer_pool_on() || size > BUFFER_MAX { return None; }
+    let requests = BUFFER_REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if requests % 1024 == 0 {
+        tracing::info!(requests, upload = BUFFER_HITS[0].load(Ordering::Relaxed),
+            shared = BUFFER_HITS[1].load(Ordering::Relaxed), heaps_created = BUFFER_HEAPS.load(Ordering::Relaxed),
+            "UMBRA Wave13 pool progress");
+    }
+    let (pool, properties, flags, state) = if shared {
+        (&CPU_SHARED, D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)
+    } else {
+        (&CPU_UPLOADS, D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ)
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: size.max(1), Height: 1,
+        DepthOrArraySize: 1, MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, Flags: flags, ..Default::default()
+    };
+    let info = unsafe { device.GetResourceAllocationInfo(0, &[desc]) };
+    if !valid_native_allocation(info.SizeInBytes, info.Alignment) || info.SizeInBytes > BUFFER_MAX { return None; }
+    let (piece, heap, again) = {
+        let mut allocator = lock(pool);
+        allocator.rested(now());
+        let grow = allocator.blocks() < BUFFER_BLOCK_LIMIT && !crate::residency::pressured()
+            && !crate::residency::critical_commit();
+        allocator.take(info.SizeInBytes, info.Alignment, now(), || {
+            if !grow { return None; }
+            let heap_desc = D3D12_HEAP_DESC { SizeInBytes: BLOCK, Properties: properties,
+                Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident() };
+            let mut heap: Option<ID3D12Heap> = None;
+            if let Err(e) = unsafe { device.CreateHeap(&heap_desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                return None;
+            }
+            let heap = heap?;
+            crate::host::resident(device, &heap).ok()?;
+            if shared { crate::host::mapped(device).ok()?; }
+            BUFFER_HEAPS.fetch_add(1, Ordering::Relaxed);
+            Some(heap)
+        })?
+    };
+    if !native_placement_fits(piece, info.SizeInBytes, info.Alignment) {
+        lock(pool).give(piece, now());
+        return None;
+    }
+    let mut resource: Option<ID3D12Resource> = None;
+    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut resource) };
+    if result.is_err() || resource.is_none() {
+        drop(resource);
+        lock(pool).give(piece, now());
+        return None;
+    }
+    let resource = resource?;
+    let mut data = std::ptr::null_mut();
+    if unsafe { resource.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+        drop(resource);
+        lock(pool).give(piece, now());
+        return None;
+    }
+    if again {
+        // Reused physical bytes must match the zero-initialized committed path.
+        unsafe { std::ptr::write_bytes(data.cast::<u8>(), 0, size.max(1) as usize) };
+    }
+    give_back_to(&resource, piece, pool);
+    BUFFER_HITS[usize::from(shared)].fetch_add(1, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::book::made(&resource, || if shared { "a pooled shared buffer".into() } else { "a pooled upload buffer".into() });
+        crate::book::block(&heap, &resource, piece.start, BLOCK);
+    }
+    Some((resource, data.cast()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,6 +894,23 @@ mod tests {
         assert!(!r.whole(1024));
         r.give(100, 28);
         assert!(r.whole(1024));
+    }
+
+    #[test]
+    fn reusable_room_excludes_reservations_and_resting_pieces() {
+        static LIMIT: AtomicUsize = AtomicUsize::new(2);
+        let mut pool = Pool::with_retention(2, &LIMIT);
+        let (a, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (b, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(2)).unwrap();
+        assert_eq!(pool.reusable_bytes(0), BLOCK / 4);
+        pool.give(a, 0);
+        assert_eq!(pool.reusable_bytes(REST - 1), BLOCK / 4);
+        assert_eq!(pool.reusable_bytes(REST), 3 * BLOCK / 4);
+        pool.give(b, REST);
+        assert_eq!(pool.reusable_bytes(2 * REST - 1), 3 * BLOCK / 4);
+        assert_eq!(pool.reusable_bytes(2 * REST), BLOCK);
+        pool.reclaim(2 * REST, 0, true);
+        assert_eq!(pool.reusable_bytes(2 * REST), 0);
     }
 
     #[test]

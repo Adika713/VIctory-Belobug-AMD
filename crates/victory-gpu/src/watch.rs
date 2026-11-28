@@ -59,6 +59,10 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         let before = self.written.insert(page, now).unwrap_or(0);
+        if cpu_path() {
+            let latest = self.group_latest.entry(page / JOURNAL_GROUP).or_default();
+            *latest = (*latest).max(now);
+        }
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -118,6 +122,75 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     })
 }
 
+/// Exact containment index. Never join partially overlapping or adjacent
+/// askings: only a *single* successful kernel asking can certify a range.
+/// The indexed representation drops only fully contained ranges. Its start
+/// and end keys are strictly increasing, so one predecessor answers a query.
+enum AskedRanges {
+    Linear(Vec<(usize, usize)>),
+    Indexed(BTreeMap<usize, usize>),
+}
+
+impl Default for AskedRanges {
+    fn default() -> Self {
+        if cpu_path() { Self::Indexed(BTreeMap::new()) } else { Self::Linear(Vec::new()) }
+    }
+}
+
+impl AskedRanges {
+    fn from_ranges(ranges: Vec<(usize, usize)>) -> Self {
+        if !cpu_path() { return Self::Linear(ranges); }
+        let mut out = Self::Indexed(BTreeMap::new());
+        for (first, last) in ranges { out.push((first, last)); }
+        out
+    }
+
+    fn covers(&self, first: usize, last: usize) -> bool {
+        match self {
+            Self::Linear(ranges) => ranges.iter().any(|&(a, b)| a <= first && last <= b),
+            Self::Indexed(ranges) => ranges.range(..=first).next_back().is_some_and(|(_, &b)| last <= b),
+        }
+    }
+
+    fn push(&mut self, (first, last): (usize, usize)) {
+        if self.covers(first, last) { return; }
+        match self {
+            Self::Linear(ranges) => ranges.push((first, last)),
+            Self::Indexed(ranges) => {
+                while let Some((a, b)) = ranges.range(first..).next().map(|(&a, &b)| (a, b)) {
+                    if b > last { break; }
+                    ranges.remove(&a);
+                }
+                ranges.insert(first, last);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        match self { Self::Linear(ranges) => ranges.clear(), Self::Indexed(ranges) => ranges.clear() }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self { Self::Linear(ranges) => ranges.is_empty(), Self::Indexed(ranges) => ranges.is_empty() }
+    }
+}
+
+/// A coarse upper bound on the last write in each 16 MiB region. It may
+/// include writes outside a requested range, which can only force the
+/// exact old test, never certify a dirty page as clean.
+const JOURNAL_GROUP: usize = 256;
+
+pub(crate) fn cpu_path() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UMBRA_CPU_PATH"))
+}
+
+static CLEAN_GROUPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn clean_group_stats() -> u64 {
+    CLEAN_GROUPS.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
 struct Journal {
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
@@ -128,7 +201,8 @@ struct Journal {
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
     /// from the journal, without another kernel call.
-    ahead: Vec<(usize, usize)>,
+    ahead: AskedRanges,
+    group_latest: BTreeMap<usize, u64>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
     /// other ahead asking is made, and `ahead` stays, until
@@ -145,7 +219,8 @@ struct Journal {
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-    ahead: Vec::new(),
+    ahead: AskedRanges::Linear(Vec::new()),
+    group_latest: BTreeMap::new(),
     ahead_asked: 0,
     kept: false,
 });
@@ -326,6 +401,13 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // A kept submission-wide asking already makes the old path return
+    // after filtering and sorting these ranges. Avoid that work, but do
+    // not cache this answer across flushes: a title write may end it.
+    if dirty_refresh() && journal().kept {
+        DIRTY_REFRESH[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -362,7 +444,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
-    j.ahead = asked;
+    j.ahead = AskedRanges::from_ranges(asked);
     let now = j.ahead_asked;
     for (page, parts) in written {
         j.note(page, parts, now);
@@ -507,6 +589,13 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    // While the submission-wide asking stands, this function is a no-op.
+    // Use a read guard instead of contending for an exclusive journal lock.
+    // The original write-side test remains for the other case.
+    if dirty_refresh() && journal().kept {
+        DIRTY_REFRESH[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
@@ -557,6 +646,9 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         let mut j = journal_mut();
         std::mem::take(&mut j.ahead)
     };
+    // A previous empty journal (including the initial static one) may
+    // still have its linear representation. Select the configured index.
+    if ahead.is_empty() { ahead = AskedRanges::default(); }
     // `ask_ahead` leaves a range that lies alone to `writes`, which asks
     // once per flush: with one asking for the submission that was every
     // such range asked again at each of its 70 flushes (run 76: 2,300
@@ -568,7 +660,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        if !ahead.covers(first, last)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
@@ -660,9 +752,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    j.ahead.covers(first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -681,7 +771,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| j.ahead.covers(first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -765,14 +855,63 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !j.ahead.covers(first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    // A whole-range copy certifies every page at least as of `ranged`.
+    // The group maxima include every journal write, even alias writes.
+    // If they cannot certify the range, use precisely the old page test.
+    if cpu_path() && ranged != 0 && last.saturating_sub(first) >= 16
+        && groups_clean(&j.group_latest, first, last, ranged)
+    {
+        CLEAN_GROUPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return true;
+    }
     (ranged != 0 || taken.iter().all(|&at| at != 0))
         && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
+}
+
+fn groups_clean(groups: &BTreeMap<usize, u64>, first: usize, last: usize, ranged: u64) -> bool {
+    first < last && groups.range(first / JOURNAL_GROUP..=(last - 1) / JOURNAL_GROUP).all(|(_, &at)| at <= ranged)
+}
+
+#[cfg(test)]
+mod cpu_path_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_asking_matches_single_range_containment() {
+        let mut index = AskedRanges::Indexed(BTreeMap::new());
+        let mut original = Vec::new();
+        let mut seed = 17u64;
+        for _ in 0..512 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let a = ((seed >> 32) % 2048) as usize;
+            let b = a + ((seed >> 48) % 96) as usize + 1;
+            index.push((a, b)); original.push((a,b));
+            for first in (0..2048).step_by(11) {
+                let last = first + 37;
+                assert_eq!(index.covers(first, last), original.iter().any(|&(a,b)| a <= first && last <= b));
+            }
+        }
+        index.clear(); assert!(index.is_empty());
+        index.push((0, 4)); index.push((3, 8)); index.push((8, 10));
+        assert!(!index.covers(1, 9)); assert!(!index.covers(7, 9));
+        assert!(index.covers(3, 8));
+    }
+
+    #[test]
+    fn group_certificate_never_misses_a_newer_page() {
+        let mut groups = BTreeMap::new();
+        groups.insert(0, 12); groups.insert(1, 20);
+        assert!(groups_clean(&groups, 0, 256, 12));
+        assert!(!groups_clean(&groups, 250, 257, 12));
+        assert!(groups_clean(&groups, 250, 257, 20));
+        assert!(!groups_clean(&groups, 256, 256, 20));
+    }
 }
 
 impl Tracked {
@@ -843,6 +982,20 @@ const BLOCK: usize = PAGE;
 pub(crate) fn light() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_REFRESH").is_none_or(|v| v != "0"))
+}
+
+/// Opt-in: reduce scheduling and redundant journal work around light
+/// refreshes, without changing the proof that a range is unchanged.
+pub(crate) fn dirty_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    light() && *ON.get_or_init(|| crate::switch::on("VICTORY_UMBRA_DIRTY_REFRESH"))
+}
+
+static DIRTY_REFRESH: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+pub(crate) fn dirty_refresh_stats() -> [u64; 2] {
+    DIRTY_REFRESH.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -3248,7 +3401,8 @@ mod parts_tests {
         let mut j = Journal {
             written: BTreeMap::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
-            ahead: Vec::new(),
+            ahead: AskedRanges::Linear(Vec::new()),
+            group_latest: BTreeMap::new(),
             ahead_asked: 0,
             kept: false,
         };

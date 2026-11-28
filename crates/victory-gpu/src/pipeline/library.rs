@@ -568,6 +568,24 @@ pub(crate) fn pipeline(
     load: impl FnOnce(&ID3D12PipelineLibrary1, PCWSTR) -> windows::core::Result<ID3D12PipelineState>,
     create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    // Vulkan's D3D12 pipeline library is unavailable on the tested backend.
+    // Isolate concurrent driver PSO creation as a possible crash cause, and
+    // record the exact shader set before entering the native driver. Never
+    // hold this lock while creating roots, translating shaders or submitting.
+    if std::env::var_os("UMBRA_GRAPHICS_BACKEND").is_some_and(|v| v == "vulkan") {
+        static VULKAN_PSO: Mutex<()> = Mutex::new(());
+        let _serial = VULKAN_PSO.lock().unwrap_or_else(|e| e.into_inner());
+        let thread = crate::host::thread_id();
+        let label = LABEL.with(|l| l.borrow().clone());
+        let began = std::time::Instant::now();
+        tracing::info!(pso = %name, shaders = %label, thread, "UMBRA Vulkan PSO begin");
+        let _call = call("make", name);
+        MADE.fetch_add(1, Ordering::Relaxed);
+        let result = create();
+        tracing::info!(pso = %name, thread, ok = result.is_ok(),
+            ms = began.elapsed().as_secs_f64() * 1000.0, "UMBRA Vulkan PSO end");
+        return result;
+    }
     let wide = HSTRING::from(name);
     let Some(library) = library().filter(|_| !STATIC_SAMPLERS.get()) else {
         MADE.fetch_add(1, Ordering::Relaxed);

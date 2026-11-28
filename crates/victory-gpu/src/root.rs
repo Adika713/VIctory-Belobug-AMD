@@ -50,7 +50,48 @@ type Serialize =
 type SerializeVersioned =
     unsafe extern "system" fn(*const VersionedDesc, *mut *mut c_void, *mut *mut c_void) -> HRESULT;
 
-/// An export of the host's `d3d12.dll` in System32, looked up once.
+/// The Vulkan experiment runs from an isolated executable directory. Never mix
+/// a system root-signature serializer with an app-local D3D12 device.
+#[cfg(windows)]
+pub(crate) fn vulkan_selected() -> bool {
+    std::env::var_os("UMBRA_GRAPHICS_BACKEND").is_some_and(|v| v == "vulkan")
+}
+
+#[cfg(windows)]
+fn vulkan_module(name: &str) -> Option<windows_sys::Win32::Foundation::HMODULE> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetModuleFileNameW};
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+    if module.is_null() { return None; }
+    let mut path = vec![0u16; 32768];
+    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    if n == 0 || n >= path.len() { return None; }
+    use std::os::windows::ffi::OsStringExt;
+    let actual = std::path::PathBuf::from(std::ffi::OsString::from_wide(&path[..n])).canonicalize().ok()?;
+    let expected = std::env::current_exe().ok()?.parent()?.join(name).canonicalize().ok()?;
+    if !actual.to_string_lossy().eq_ignore_ascii_case(&expected.to_string_lossy()) {
+        tracing::error!(%name, actual = %actual.display(), expected = %expected.display(), "UMBRA Vulkan DLL mismatch");
+        return None;
+    }
+    tracing::info!(%name, path = %actual.display(), "UMBRA Vulkan local module");
+    Some(module)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_vulkan_modules(core: bool) -> windows::core::Result<()> {
+    if vulkan_selected() {
+        let names: &[&str] = if core { &["d3d12.dll", "dxgi.dll", "d3d12core.dll"] } else { &["d3d12.dll", "dxgi.dll"] };
+        for name in names {
+            if vulkan_module(name).is_none() {
+                tracing::error!(%name, "UMBRA Vulkan backend refused: missing or non-local DLL");
+                return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An export of the selected D3D12 runtime, looked up once.
 fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
     *cache.get_or_init(|| {
         #[cfg(windows)]
@@ -58,6 +99,10 @@ fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
             use windows_sys::Win32::System::LibraryLoader::{
                 GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
             };
+            if vulkan_selected() {
+                let module = vulkan_module("d3d12.dll")?;
+                return unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize);
+            }
             let dll: Vec<u16> = "d3d12.dll".encode_utf16().chain([0]).collect();
             // SAFETY: a NUL-terminated name; System32 only.
             let module = unsafe {

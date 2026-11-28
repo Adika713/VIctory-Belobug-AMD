@@ -1672,6 +1672,15 @@ fn placed_resource_words(desc: *const [u32; 14]) -> Option<[u32; 14]> {
 /// 131,392 values in word 3 and 36,413 in word 9 of a million shapes, each
 /// a new shape for the same view. Words 10 and on (the address and the
 /// console's own fields) are kept; an unknown dimension keeps all.
+fn wave13_shapes() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var_os("VICTORY_UMBRA_WAVE13_SHAPES").is_some_and(|v| v == "1");
+        tracing::info!(enabled, "UMBRA Wave13 canonical shapes");
+        enabled
+    })
+}
+
 fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16]> {
     let mut d = words(desc)?;
     // Words of the union each dimension uses (D3D12_BUFFER_SRV and the like).
@@ -1691,6 +1700,12 @@ fn placed_view_words(desc: *const [u32; 16], unordered: bool) -> Option<[u32; 16
             d[3] = 0;
         }
         d[start + used..10].fill(0);
+        // Wave 13: the Windows host reads words 0..10 and address 10..12.
+        // Discard only unused console hints for recognized view dimensions.
+        // Preserve unknown dimensions and all shader-visible fields.
+        if wave13_shapes() {
+            d[12..].fill(0);
+        }
     }
     Some(d)
 }

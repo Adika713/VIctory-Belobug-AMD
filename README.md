@@ -1,58 +1,97 @@
 # UMBRA
 
-UMBRA is a Windows x64 compatibility layer for Xbox Series titles, based on VIctory. Development focuses on **AMD Radeon performance and rendering correctness**. This branch also contains experimental NVIDIA integration. Build the runtime locally and supply your own game files.
+UMBRA is a Windows compatibility layer based on [VIctory](https://github.com/Marvisak/VIctory). To run it, supply your own Xbox Series game files.
 
-## Measured on AMD Radeon
+## Performance on the UMBRA test PC
 
-AMD Ryzen 5 5600X (6 cores, 12 threads), Radeon RX 9060 XT (driver 32.0.31044.16), 32 GiB RAM, Windows 11 Pro. These development-run samples come from local logs on 27 November 2026.
+Measured on 26 November 2026 with the local `codex/umbra-context-glyphs` development build. The public `main` branch contains an earlier source snapshot.
 
-| Run and scene | Observed FPS | Frame time |
-| --- | ---: | ---: |
-| RT on, light intro/loading frames | 30.0 | 33.3–33.4 ms |
-| RT on, first heavy transition samples | 0.7–4.8 | 207–1,340 ms |
-| RT on, seven successive 3D intervals after the initial stalls | 10.4–14.7 | 68–96 ms |
-| Earlier RT-off 3D intervals at roughly 1,300–2,100 draws per frame | 13.6–16.6 | 60–73 ms |
+| Component | Test system |
+|---|---|
+| CPU | AMD Ryzen 5 5600X, 6 cores / 12 threads |
+| GPU | AMD Radeon RX 9060 XT, Windows driver 32.0.31044.16 |
+| Memory | 32 GiB installed, 2 × 16 GiB at 3600 MT/s |
+| OS | Windows 11 Pro, build 26300 |
 
-These are runtime reporting intervals across different workloads and builds. A controlled RT comparison, whole-run average, 1% lows, and NVIDIA benchmarks are unavailable. The tester reported that visible flicker disappeared with RT enabled. The latest run reported all 53 acceleration-structure builder pipelines available. Heavy streaming transitions can still stall.
+| Scene | Observed performance |
+|---|---|
+| Boat, camera stationary | About 15–17 FPS. One HUD reading showed 16.0 FPS, 64.4 ms/frame and 4,282 draws/frame. |
+| Prison gameplay | About 12.5–13.8 FPS in the sampled section. |
+| Cinematic | About 6–7 FPS observed by the player. |
+| Brief gameplay peaks | The player saw 18–19 FPS. |
+| Intro and transition into a heavier scene | The log showed 30 FPS at 12 draws/frame, followed by a 1.5 FPS reporting interval at 867 draws/frame. |
 
-### Xbox Series S vs. Series X
+These are scene-specific HUD readings and log intervals. A full-run average, 1% low and controlled before/after comparison are still unavailable. The boat HUD showed 99% usage on the busiest GPU engine and 30.28 of 31.89 GiB of system RAM in use. Distant foliage can disappear and reappear, textures can arrive late, and streaming transitions can still cause long stalls.
 
-Measured on the Radeon test PC above on 28 November 2026. FPS values are runtime frame-rate samples with FSR frame generation enabled in each configuration.
+The development build draws on the [VIctory Belobug AMD fork](https://github.com/Belobug/VIctory-Belobug-AMD). Its published RX 7900 XTX figures were measured on a different PC. The UMBRA measurements above are from the RX 9060 XT.
 
-| Console profile | Output and upscaling | RT | First transition sample | Later FPS | Heavy scene |
-| --- | --- | --- | ---: | ---: | ---: |
-| **Xbox Series S** | 1080p, console upscaler + FSR 3 frame generation | Off | 2.4 FPS (412.3 ms) | **22.4–25.4 FPS** (39.3–44.6 ms), about one minute at 1,100–1,500 draws/frame | 7.8–9.0 FPS (111.0–127.4 ms) at 5,700–6,900 draws/frame |
-| **Xbox Series X** | 4K output, AMD FSR Quality + frame generation | On | 0.4 FPS (2,766.0 ms) | **13.0–15.5 FPS** (64.4–77.2 ms) at 1,300–1,700 draws/frame | 6.6–6.8 FPS (147.9–152.3 ms) at 3,200–3,600 draws/frame |
-| **Xbox Series X** | 1080p window fit, 4K output, AMD FSR Performance + frame generation | On | 1.8 FPS (549.4 ms) | **10.1–11.8 FPS** (84.9–99.1 ms) at 2,100–4,200 draws/frame | 3.7 FPS (268.3 ms) at about 4,500 draws/frame during the early transition |
+## UMBRA controls
 
-The 1080p-window Series X run used a 1920×1080 FSR input and a 3840×2160 output before window scaling. The RT builder reported 53 ready host pipelines in both Series X runs. These are separate runs with different scenes, RT settings and output paths. The table records what each configuration achieved in its sampled scenes.
+Start UMBRA with `START_UMBRA.cmd`. The **Vezérlés** page changes a profile's
+keys, mouse sensitivity, smoothing, deadzone, and response curve. Enter a
+new profile name and save to create a separate layout. The profiles are kept
+under `%LOCALAPPDATA%/Umbra/7900XTX/input-profiles.json`.
 
+WASD drives the left stick. F8 captures or releases the mouse, which drives
+the right stick while captured. Alt-Tab releases it. Right-click and left-click
+act as LT and RT by default. Keyboard, mouse, and a connected Xbox controller
+contribute to the same GameInput reading. Set `UMBRA_NATIVE_INPUT=0` before
+starting the launcher to use the previous keyboard input path.
 
-## Build and launch
+## How to run it
 
-Use Windows x64, a CPU with AVX2, a Direct3D 12 GPU with Shader Model 6.6 and mesh shaders, MSVC build tools, Rust via rustup, and Python 3 with Tk. Configure paths outside the checkout with [victory.example.toml](victory.example.toml) if needed.
+You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
+model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
+tools, and your own dump of the title.
 
 ```powershell
-git clone --branch nvidia-fork https://github.com/Alazuriel/UMBRA.git
-Set-Location UMBRA
+git clone https://github.com/avatarmanz/VIctory-7900XTX
+cd VIctory-7900XTX
+copy victory.example.toml victory.toml      # then set your paths, outside this folder
 cargo build --locked --profile diag -p victory --features diagnostics
-if ($LASTEXITCODE -eq 0) { .\START_UMBRA.cmd }
+scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
-Select your executable and console profile in the launcher. The launcher prepares or reuses the local shader cache. Controls saves keyboard and mouse profiles locally. The UMBRA HUD displays the selected bindings. Gameplay context selection is manual.
+`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
+something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
 
-## Development focus
+Before the first run, ahead of time (both can be stopped and go on later):
 
-- Parallel command recording and command-list reuse.
-- Budgeted texture streaming and synchronization between uploads and descriptor visibility.
-- Reduced CPU work around GPU readback, buffer copies, and descriptor refresh.
-- Ray-tracing compatibility and AMD frame-time tuning.
+```powershell
+target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
+target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
+```
 
-See [technical findings](docs/findings.md), [runtime and diagnostics](docs/README-fxceless.md), and the [asset policy](docs/asset-policy.md).
+Commands, debugging switches and upstream's own description:
+[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
+described in a comment where it is read.
+
+## What is different here
+
+In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+
+- **List calls are written down, not carried out, on the title's threads**
+  (`VICTORY_THIN`): eight threads of ours translate them.
+- **Submissions are prepared by a thread of ours and joined**
+  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
+  threads spread: refreshes, compares (AVX2), descriptor records, landings.
+- **What shaders wrote comes back beside the write guards**, by the dwords that
+  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
+- **Buffer fills that need bytes still on the card are done on the card**
+  (`VICTORY_CARD_STEPS`) instead of waiting for it.
+- **The title's writes are caught more cheaply**: one view opened at a fault,
+  blocks that rest, places in the title's code that look before they write.
+- **Textures go up on a copy queue of their own** and a slot shows one only after
+  its upload ran, which also ended a device loss that came every 15 minutes or so.
+- **Boats float**: textures that shaders write and the title's CPU reads go back
+  to title memory (from fxceless and Geckomacabre, on by default here).
+- **Frame record and replay** with per-pass times and shader variants compared
+  turn by turn ([docs/replay.md](docs/replay.md)).
 
 ## Credits
 
-- **[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)** by avatarmanz: the Radeon-focused base used for this development line.
+This is a tree of other people's work with more on top. The history is kept, and
+commits taken from elsewhere name the commit and its author.
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
@@ -74,4 +113,11 @@ See [technical findings](docs/findings.md), [runtime and diagnostics](docs/READM
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE) and the [asset policy](docs/asset-policy.md) for the existing format-table exception.
+GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
+covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+
+### Context profiles and keyboard glyphs
+
+Open **Vezérlés → Kontextusok és egérgombok**. Each named keyboard preset has six editable layouts. Choose a starting layout and save. F9 cycles layouts during play by default. The selector and capture key are reserved. Each virtual control accepts two keyboard or mouse buttons. The mouse can drive either stick or neither. Capture, sensitivity, smoothing and response settings come from the parent preset. At first use each layout inherits the existing bindings. Saving context layouts makes those bindings explicit.
+
+The external HUD shows the selected layout and binding legend, including aliases. Keyboard or captured mouse activity and deliberate physical controller movement select the displayed device. Both sources continue feeding GameInput simultaneously. The HUD uses a process window property and its existing refresh timer. GameInput exposes device readings and vibration, without a semantic action identifier, vehicle state or reference to a drawn prompt. Switching gameplay contexts is manual. Replacing title-rendered prompts would need an identified UI integration in the title. This branch only draws UMBRA's own glyphs.

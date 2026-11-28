@@ -192,7 +192,121 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
     crate::shadow::peek(src as u64, len as u64).filter(|s| s.written() && !s.in_place())
 }
 
+// A separate, bounded recording-time experiment, not a relaxation of plan().
+// Learned addresses are only a filter; the current recording must itself
+// contain the exact copy. A later possibly overlapping write blocks it.
+const SNAPSHOT_MAX: usize = 4;
+const CONSTANT_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER.0
+    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+    | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+    | D3D12_RESOURCE_STATE_COPY_SOURCE.0,
+);
+static CONSTANT_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+pub(super) fn log_constants(frames: f64) {
+    if !card_steps::placed_constants_enabled() { return; }
+    let [candidates, snapshots, rejected, capped, bytes] =
+        CONSTANT_STATS.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+    tracing::info!(candidates, snapshots, rejected, capped, bytes, frames,
+        "UMBRA placed constant snapshots");
+}
+
+fn constant_overlap(src: usize, len: usize, dst: usize, bytes: usize) -> bool {
+    len != 0 && bytes != 0 && src < dst.saturating_add(bytes) && dst < src.saturating_add(len)
+}
+
+/// Search backwards from the fill, never past a potentially intervening
+/// writer. Require an exact copy rather than reading unproved extra bytes.
+fn constant_source(steps: &[Step], src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
+    for step in steps.iter().rev() {
+        match step {
+            Step::Placed(p) if constant_overlap(src, len, p.dst, p.len) => {
+                return (p.dst == src && p.len == len && !p.shadow.in_place()
+                    && p.shadow.left(src as u64) >= len as u64)
+                    .then(|| p.shadow.clone());
+            }
+            &Step::Copy(dst, _, bytes) | &Step::GpuWrite(_, dst, bytes)
+                if constant_overlap(src, len, dst, bytes) => return None,
+            Step::Run(_) => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Read the already recorded placed copy at its actual position on the GPU.
+/// Same source-buffer convention and wait_for_all as place_source(); unlike
+/// a texture's intermediate, this buffer is readable both as CBV and raw SRV.
+fn record_constant(host: &Host, list: &ID3D12GraphicsCommandList,
+    from: &ID3D12Resource, offset: u64, to: &ID3D12Resource, len: u64) {
+    // SAFETY: open list, live buffers, source range checked by caller, new
+    // destination in COMMON with room for the 256-byte-aligned constant view.
+    unsafe {
+        wait_for_all(host, list);
+        list.CopyBufferRegion(to, 0, from, offset, len);
+        list.ResourceBarrier(&[transition(to, D3D12_RESOURCE_STATE_COPY_DEST, CONSTANT_READ)]);
+        wait_for_all(host, list);
+    }
+}
+
 impl HostList {
+    /// An exact learned fill can be recorded here instead of being put in
+    /// Step::Fill and subsequently hoisted into the submission prelude. No
+    /// CPU read is omitted unless the snapshot was successfully recorded.
+    pub(crate) fn placed_constant(&self, src: usize, len: usize) -> Option<(ID3D12Resource, u64)> {
+        if !card_steps::placed_constants_enabled() || len == 0 || len > 1024 || len % 4 != 0 {
+            return None;
+        }
+        let from = {
+            let d = self.deferred();
+            if !d.placed_constant_keys.contains(&(src, len)) { return None; }
+            CONSTANT_STATS[0].fetch_add(1, Ordering::Relaxed);
+            if d.placed_constant_buffers.len() >= SNAPSHOT_MAX {
+                CONSTANT_STATS[3].fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            constant_source(&d.copies, src, len)
+        };
+        let Some(from) = from else {
+            CONSTANT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        let host = host()?;
+        let offset = from.offset(src as u64);
+        if offset.checked_add(len as u64).is_none_or(|end| end > from.width()) {
+            CONSTANT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let Some(buffer) = self.between(host, len as u64) else {
+            CONSTANT_STATS[2].fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        // A placed step itself owns from. Keep the destination through this
+        // recording's fence, as well as through the descriptor's lifetime.
+        self.flush_indirect();
+        record_constant(host, &self.list, &from.buffer, offset, &buffer, len as u64);
+        self.deferred().placed_constant_buffers.push(buffer.clone());
+        #[cfg(feature = "diagnostics")]
+        self.note_op(|| format!("placed constant snapshot {src:#x}+{len:#x}"));
+        CONSTANT_STATS[1].fetch_add(1, Ordering::Relaxed);
+        CONSTANT_STATS[4].fetch_add(len as u64, Ordering::Relaxed);
+        // SAFETY: a live buffer; its beginning is 256-byte aligned.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
+    }
+
+    /// A recording may be named twice in one ExecuteCommandLists. Return
+    /// its private constant buffers to their initial state before closing.
+    pub(super) fn placed_constants_common(&self) {
+        let d = self.deferred();
+        if d.placed_constant_buffers.is_empty() { return; }
+        let barriers: Vec<_> = d.placed_constant_buffers.iter()
+            .map(|b| transition(b, CONSTANT_READ, D3D12_RESOURCE_STATE_COMMON)).collect();
+        // SAFETY: buffers are still owned by the recording and in CONSTANT_READ.
+        unsafe { self.list.ResourceBarrier(&barriers) };
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). `false` if it is to be done at submission.
     pub(crate) fn place_copy(&self, dst: usize, src: usize, len: usize) -> bool {
@@ -248,7 +362,12 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
+        let learned = card_steps::wants_placed_constant(dst, len);
         let mut deferred = self.deferred();
+        if learned && deferred.placed_constant_keys.len() < 16
+            && !deferred.placed_constant_keys.contains(&(dst, len)) {
+            deferred.placed_constant_keys.push((dst, len));
+        }
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,
@@ -294,6 +413,47 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn placed_constant_overlap_checks_full_and_partial_writers() {
+        assert!(constant_overlap(0x1000, 208, 0x1000, 208));
+        assert!(constant_overlap(0x1000, 208, 0x10cf, 2));
+        assert!(constant_overlap(0x1000, 208, 0xfff, 2));
+        assert!(!constant_overlap(0x1000, 208, 0x10d0, 16));
+        assert!(!constant_overlap(0x1000, 208, 0x1000, 0));
+        assert!(constant_source(&[Step::Copy(0x1000, 0x3000, 208)], 0x1000, 208).is_none());
+        assert!(constant_source(&[Step::Run(Box::new(|| {}))], 0x1000, 208).is_none());
+    }
+
+    /// Exercises the actual D3D12 snapshot and CBV/raw-compatible state,
+    /// with deterministic data. Run in a separate process with WARP or GPU.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn placed_constant_gpu_snapshot_bytes() {
+        let host = host().expect("D3D12 host required");
+        let list = host.new_list().unwrap();
+        let (upload, data) = host.upload_buffer(4096).unwrap();
+        let bytes: Vec<u8> = (0..288).map(|i| (i * 17 + 3) as u8).collect();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len()) };
+        let src = host.uav_buffer(65536).unwrap();
+        let snapshot = host.uav_buffer(65536).unwrap();
+        let (out, mapped) = host.shared_buffer(65536).unwrap();
+        unsafe {
+            list.list.CopyBufferRegion(&src, 16, &upload, 0, bytes.len() as u64);
+            list.list.ResourceBarrier(&[transition(&src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        record_constant(host, &list.list, &src, 16, &snapshot, 208);
+        unsafe {
+            list.list.CopyBufferRegion(&out, 0, &snapshot, 0, 208);
+            list.list.ResourceBarrier(&[transition(&snapshot, CONSTANT_READ, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(unsafe { std::slice::from_raw_parts(mapped, 208) }, &bytes[..208]);
+        assert_eq!(host.log_messages(), None);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

@@ -19,6 +19,8 @@ use crate::host::transition;
 
 /// The jobs of one pass.
 pub(crate) const JOBS: u32 = 256;
+/// Ordered batches fit in one group so the budget is charged in call order.
+pub(crate) const ORDERED_JOBS: u32 = 64;
 /// The bytes of its table in upload memory: the count, then the jobs.
 pub(crate) const TABLE: u64 = 16 + 16 * JOBS as u64;
 /// The bytes of a clamped record's place in the scratch buffer.
@@ -43,6 +45,9 @@ RWByteAddressBuffer dst_args : register(u0);
 RWByteAddressBuffer budget : register(u1);
 static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
+#ifndef UMBRA_SPARSE_BATCH
+#define UMBRA_SPARSE_BATCH 0
+#endif
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
@@ -55,8 +60,12 @@ uint load(uint source, uint at) {
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group_id : SV_GroupID) {
     uint count = jobs.Load(0);
+    // SV_GroupID is group-uniform by definition. FXC does not infer that
+    // SV_DispatchThreadID.x - SV_GroupIndex is also group-uniform.
+    uint first = group_id.x * 64u;
+    uint n = count > first ? min(64u, count - first) : 0u;
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -106,75 +115,114 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         cost *= job.x >> 16;
     }
-    costs[gi] = cost;
-    GroupMemoryBarrierWithGroupSync();
-    if (active && kind > 2) {
-        uint was;
-        InterlockedMax(largest_asked, asked, was);
-        InterlockedAdd(all_asked, min(asked, 1u << 24), was);
-    }
-    uint first = id.x - gi;
-    uint n = count > first ? min(64u, count - first) : 0u;
-    if (gi == 0 && n > 0) {
-        uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
-            uint next = before;
-            for (uint j = 0; j < n; j++) {
-                uint c = costs[j];
-                if (c > 0 && next < BUDGET) {
-                    next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+#if UMBRA_SPARSE_BATCH
+    // All lanes take the same outer branch, determined only by the read-only
+    // table header and SV_GroupID. In particular, no lane may return before
+    // the collective branch. An empty group performs no budget operation.
+    [branch]
+    if (n <= 1) {
+        if (n == 1 && gi == 0) {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = before;
+                if (cost > 0) {
+                    next = (BUDGET - before < cost) ? (REST ? BUDGET : before) : (before + cost);
+                }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            bool fit = cost == 0 || (before < BUDGET && BUDGET - before >= cost);
+            uint told;
+            if (!fit) budget.InterlockedAdd(12, 1, told);
+            if (cost >= (1u << 22)) budget.InterlockedMax(16, cost, told);
+            if (kind > 2 && asked > 0) {
+                budget.InterlockedMax(4, asked, told);
+                budget.InterlockedAdd(8, min(asked, 1u << 24), told);
+            }
+            if (!fit) {
+                record[0] = 0;
+                record[1] = 0;
+                if (kind > 1) record[2] = 0;
+            }
+            for (uint s = 0; s < words; s++) {
+                dst_args.Store(job.z + s * 4, record[s]);
+            }
+        }
+    } else
+#endif
+    {
+        costs[gi] = cost;
+        GroupMemoryBarrierWithGroupSync();
+        if (active && kind > 2) {
+            uint was;
+            InterlockedMax(largest_asked, asked, was);
+            InterlockedAdd(all_asked, min(asked, 1u << 24), was);
+        }
+        if (gi == 0 && n > 0) {
+            uint before;
+            budget.InterlockedOr(0, 0, before);
+            [allow_uav_condition]
+            while (before < BUDGET) {
+                uint next = before;
+                for (uint j = 0; j < n; j++) {
+                    uint c = costs[j];
+                    if (c > 0 && next < BUDGET) {
+                        next = (BUDGET - next < c) ? (REST ? BUDGET : next) : (next + c);
+                    }
+                }
+                if (next == before) break;
+                uint prev;
+                budget.InterlockedCompareExchange(0, before, next, prev);
+                if (prev == before) break;
+                before = prev;
+            }
+            uint at = before;
+            uint refused = 0;
+            uint biggest = 0;
+            for (uint k = 0; k < n; k++) {
+                uint c = costs[k];
+                uint fit = 1;
+                if (c > 0) {
+                    fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
+                    at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
+                    refused += 1 - fit;
+                    biggest = max(biggest, c);
+                }
+                fits[k] = fit;
+            }
+            // Diagnostics: the records that run empty for want of budget, and
+            // the largest cost there was (small ones are not told).
+            uint told;
+            if (refused > 0) {
+                budget.InterlockedAdd(12, refused, told);
+            }
+            if (biggest >= (1u << 22)) {
+                budget.InterlockedMax(16, biggest, told);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (gi == 0 && n > 0 && all_asked > 0) {
+            uint was;
+            budget.InterlockedMax(4, largest_asked, was);
+            budget.InterlockedAdd(8, all_asked, was);
+        }
+        if (active) {
+            if (fits[gi] == 0) {
+                record[0] = 0;
+                record[1] = 0;
+                if (kind > 1) {
+                    record[2] = 0;
                 }
             }
-            if (next == before) break;
-            uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
-            if (prev == before) break;
-            before = prev;
-        }
-        uint at = before;
-        uint refused = 0;
-        uint biggest = 0;
-        for (uint k = 0; k < n; k++) {
-            uint c = costs[k];
-            uint fit = 1;
-            if (c > 0) {
-                fit = (at < BUDGET && BUDGET - at >= c) ? 1u : 0u;
-                at = (at >= BUDGET || BUDGET - at < c) ? (REST ? BUDGET : at) : (at + c);
-                refused += 1 - fit;
-                biggest = max(biggest, c);
+            for (uint s = 0; s < words; s++) {
+                dst_args.Store(job.z + s * 4, record[s]);
             }
-            fits[k] = fit;
         }
-        // Diagnostics: the records that run empty for want of budget, and
-        // the largest cost there was (small ones are not told).
-        uint told;
-        if (refused > 0) {
-            budget.InterlockedAdd(12, refused, told);
-        }
-        if (biggest >= (1u << 22)) {
-            budget.InterlockedMax(16, biggest, told);
-        }
-    }
-    GroupMemoryBarrierWithGroupSync();
-    if (gi == 0 && n > 0 && all_asked > 0) {
-        uint was;
-        budget.InterlockedMax(4, largest_asked, was);
-        budget.InterlockedAdd(8, all_asked, was);
-    }
-    if (!active) {
-        return;
-    }
-    if (fits[gi] == 0) {
-        record[0] = 0;
-        record[1] = 0;
-        if (kind > 1) {
-            record[2] = 0;
-        }
-    }
-    for (uint s = 0; s < words; s++) {
-        dst_args.Store(job.z + s * 4, record[s]);
     }
 }
 "#;
@@ -255,6 +303,51 @@ impl Table {
         }
         Some(place(i))
     }
+
+    /// Append a distinct job even when the same source record was read before.
+    /// One group charges the budget in call order, not by a deduplicated count.
+    pub(crate) fn place_ordered(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        if id == 0 || self.sources[0] != id { return None; }
+        let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
+        offset.checked_add(words(kind)? * 4)?;
+        let i = self.times.len() as u32;
+        if i >= ORDERED_JOBS { return None; }
+        let slot = self.base + i * SLOT;
+        self.times.push(1);
+        let table = self.at as *mut u32;
+        // SAFETY: one fresh entry in the upload table, not yet submitted.
+        unsafe {
+            let to = table.add(4 + 4 * i as usize);
+            to.write_volatile(job(0, kind, 1));
+            to.add(1).write_volatile(offset);
+            to.add(2).write_volatile(slot);
+            to.add(3).write_volatile(0);
+            table.write_volatile(i + 1);
+        }
+        Some(u64::from(slot))
+    }
+}
+
+#[cfg(test)]
+mod ordered_tests {
+    use super::*;
+
+    #[test]
+    fn ordered_jobs_keep_repeated_records_distinct_and_bound_the_group() {
+        let mut storage = vec![0u32; TABLE as usize / 4];
+        let mut table = unsafe { Table::new(storage.as_mut_ptr().cast(), 256, [7, 0, 0, 0]) };
+        assert_eq!(table.place_ordered(8, 0, 0), None);
+        assert_eq!(table.place_ordered(7, 1, 0), None);
+        assert_eq!(table.place_ordered(7, u64::from(u32::MAX) - 3, 1), None);
+        for i in 0..ORDERED_JOBS {
+            assert_eq!(table.place_ordered(7, 32, 0), Some(u64::from(256 + i * SLOT)));
+        }
+        assert_eq!(table.place_ordered(7, 32, 0), None);
+        assert_eq!(storage[0], ORDERED_JOBS);
+        for i in 0..ORDERED_JOBS as usize {
+            assert_eq!(&storage[4 + i * 4..8 + i * 4], &[job(0, 0, 1), 32, 256 + i as u32 * SLOT, 0]);
+        }
+    }
 }
 
 /// Records the pass over the table at `jobs` (a host address) into `dst`,
@@ -268,6 +361,30 @@ pub(super) fn record(
     budget: u64,
     sources: [u64; SOURCES],
     jobs: u64,
+) {
+    record_groups(c, l, (dst, before), budget, sources, jobs, JOBS.div_ceil(64));
+}
+
+/// Same shader and barriers, but exactly one group for an ordered table.
+pub(super) fn record_ordered(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+) {
+    record_groups(c, l, dst, budget, sources, jobs, 1);
+}
+
+fn record_groups(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    groups: u32,
 ) {
     let after = transition(
         dst,
@@ -289,7 +406,7 @@ pub(super) fn record(
         l.SetComputeRootShaderResourceView(SOURCES as u32, jobs);
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, dst.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 2, budget);
-        l.Dispatch(JOBS.div_ceil(64), 1, 1);
+        l.Dispatch(groups, 1, 1);
         // Nothing else the pass writes is read before the next full wait
         // (the budget, by the next pass): only the records have to be there.
         l.ResourceBarrier(&[after]);

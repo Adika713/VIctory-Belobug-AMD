@@ -11504,7 +11504,7 @@ impl<'a> Lower<'a> {
         let has_cl = name.ends_with("_cl");
         let (op, sample) = match name {
             "image_sample" | "image_sample_o" | "image_sample_cl" => (60, true),
-            "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" => (62, true),
+            "image_sample_lz" | "image_sample_l" | "image_sample_lz_o" | "image_sample_l_o" => (62, true),
             "image_sample_b" | "image_sample_b_cl" => (61, true),
             "image_sample_c_lz" => (65, true),
             "image_sample_d" | "image_sample_d_cl" => (63, true),
@@ -11588,8 +11588,8 @@ impl<'a> Lower<'a> {
                 }
                 _ => self.handle(site, ss, true, (14 | if cmp { 0x8000 } else { 0 }, 0))?,
             };
-            // Texel offsets (`_o`) come first: x in bits 0-5, y in 8-13,
-            // signed (programmable offsets: gathers only).
+            // Texel offsets (`_o`) are one full dword even with A16.
+            // RDNA2: signed six-bit X[5:0], Y[13:8], Z[21:16].
             let offset_word = name.ends_with("_o");
             let first = usize::from(offset_word)
                 + usize::from(name.starts_with("image_sample_b"))
@@ -11676,14 +11676,47 @@ impl<'a> Lower<'a> {
                 *o = zero;
             }
             if offset_word && offsets > 0 {
-                let w = addr_val(self, 0)?;
-                for (k, at) in [(0, 26), (1, 18)].into_iter().take(offsets.min(2)) {
-                    // Bits at..at+5 sign-extended: shift up, then down.
-                    let left = self.s.m.i32(at);
-                    let t = self.s.m.bin(c, Bin::Shl, w, left);
-                    let k26 = self.s.m.i32(26);
-                    os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                // Do not use addr_val: A16 would truncate the offset dword.
+                let w = addr_u32(self, 0)?;
+                let immediate = self.s.m.int_value(w).map(|w| {
+                    let w = w as u32;
+                    [0, 8, 16].map(|shift| {
+                        let field = ((w >> shift) & 0x3f) as i32;
+                        (field << 26) >> 26
+                    })
+                });
+                // DXIL sample offsets must be immediate and in -8..=7 on
+                // the emitted shader model. Keep the existing programmable
+                // gather path; don't pretend larger offsets are supported.
+                if let Some(fields) = immediate.filter(|v| {
+                    v[..offsets].iter().all(|k| (-8..=7).contains(k))
+                }) {
+                    for (slot, field) in os.iter_mut().zip(fields).take(offsets) {
+                        *slot = self.s.m.i32(field as u32);
+                    }
+                } else {
+                    if name == "image_sample_l_o" {
+                        return Err("an explicit-level sample with a non-immediate or large texel offset");
+                    }
+                    // Preserve the existing X/Y fallback. In particular the
+                    // manual explicit-level gather uses programmable offsets.
+                    let n = offsets.min(2);
+                    if let Some(fields) = immediate.filter(|v| op == 60 && self.s.pixel
+                        && v[..n].iter().all(|k| (-8..=7).contains(k))) {
+                        for (slot, field) in os.iter_mut().zip(fields).take(n) {
+                            *slot = self.s.m.i32(field as u32);
+                        }
+                    } else {
+                        for (k, at) in [(0, 26), (1, 18)].into_iter().take(n) {
+                            let left = self.s.m.i32(at);
+                            let t = self.s.m.bin(c, Bin::Shl, w, left);
+                            let k26 = self.s.m.i32(26);
+                            os[k] = self.s.m.bin(c, Bin::AShr, t, k26);
+                        }
+                    }
                 }
+            } else if name == "image_sample_l_o" {
+                return Err("an explicit-level sample with a cube texel offset");
             }
             let mut args = vec![h, sh];
             args.extend(&cs);
@@ -11763,27 +11796,6 @@ impl<'a> Lower<'a> {
                     call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                 }
                 60 => {
-                    if offset_word {
-                        // DXIL wants immediate offsets in -8..=7 here; the
-                        // console's are 6-bit and may be computed. A
-                        // constant word in range becomes immediates
-                        // (upstream PR #634); anything else keeps the
-                        // offsets computed above (upstream refuses those).
-                        let w = addr_val(self, 0)?;
-                        if let Some(w) = self.s.m.int_value(w) {
-                            let w = w as u32;
-                            let field = |k: usize| {
-                                let x = (w >> (8 * k) & 0x3F) as i32;
-                                if x >= 32 { x - 64 } else { x }
-                            };
-                            let n = offsets.min(2);
-                            if (0..n).all(|k| (-8..=7).contains(&field(k))) {
-                                for (k, o) in os.iter_mut().enumerate().take(n) {
-                                    *o = self.s.m.i32(field(k) as u32);
-                                }
-                            }
-                        }
-                    }
                     args.extend(&os);
                     args.push(clamp);
                     call_sample(self, "sample.f32", 60, &args, &mut gathered)
@@ -11949,7 +11961,7 @@ impl<'a> Lower<'a> {
                     texels[0]
                 }
                 62 => {
-                    let lod = if name == "image_sample_l" {
+                    let lod = if matches!(name, "image_sample_l" | "image_sample_l_o") {
                         let x = addr_packed(self, coord_base, coords)?;
                         to_float(self, x)
                     } else {

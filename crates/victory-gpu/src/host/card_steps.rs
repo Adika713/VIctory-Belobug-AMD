@@ -103,6 +103,85 @@ fn placed_order() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
 }
 
+// Learn only actual planner refusals within one recording. No title addresses
+// or shader hashes are baked in. The recorder may already be ahead of the
+// submitter, so this is a subsequent-recording optimization, not a repair
+// of the command list that just failed planning.
+static SAME_LIST_KEYS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+static SAME_LIST_CUTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+fn same_list_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UMBRA_SAME_LIST_CUT"))
+        && stage() > 0 && placed_order() && relay_exact()
+}
+
+/// Opt-in alternative to cutting a host list: only a constant fill with a
+/// known, exact preceding placed copy is eligible. The recorder's own
+/// snapshot must not run ahead of a held indirect execution.
+pub(super) fn placed_constants_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_UMBRA_PLACED_CONSTANTS"))
+        && stage() > 0 && placed_order() && relay_exact()
+        && !crate::indirect::merge::on()
+}
+
+fn exact_constant_key(does: &[Does], steps: &[(usize, usize)], behind: (usize, usize)) -> Option<(usize, usize)> {
+    let (dst, len) = same_list_key(does, steps, behind)?;
+    match *does.get(behind.1)? {
+        Does::Fill { src, len: bytes, asked: true, to: true }
+            if src == dst && bytes == len && len <= 1024 && len % 4 == 0 => Some((dst, len)),
+        _ => None,
+    }
+}
+
+pub(super) fn wants_placed_constant(dst: usize, len: usize) -> bool {
+    len != 0 && len <= 1024 && len % 4 == 0 && placed_constants_enabled()
+        && SAME_LIST_KEYS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(dst, len))
+}
+
+// A repeated list in a submission may have the same address but a step
+// earlier in its recording. Do not learn that as an intra-recording hazard.
+fn same_list_key(does: &[Does], steps: &[(usize, usize)], behind: (usize, usize)) -> Option<(usize, usize)> {
+    let (p, r) = behind;
+    let (&(a, pi), &(b, ri)) = (steps.get(p)?, steps.get(r)?);
+    if a != b || pi >= ri {
+        return None;
+    }
+    match *does.get(p)? {
+        Does::Placed { dst, len, .. } if len != 0 => Some((dst, len)),
+        _ => None,
+    }
+}
+
+fn learn_same_list(does: &[Does], steps: &[(usize, usize)], behind: (usize, usize)) {
+    let key = if same_list_enabled() {
+        same_list_key(does, steps, behind)
+    } else if placed_constants_enabled() {
+        exact_constant_key(does, steps, behind)
+    } else {
+        None
+    };
+    let Some(key) = key else { return; };
+    let mut keys = SAME_LIST_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    if keys.contains(&key) { return; }
+    if keys.len() == 128 { keys.remove(0); }
+    keys.push(key);
+    drop(keys);
+    let count = SAME_LIST_CUTS[0].fetch_add(1, Ordering::Relaxed);
+    if count < 4 {
+        tracing::info!(dst = format_args!("{:#x}", key.0), len = key.1, reader = ?does[behind.1], "UMBRA same-list learned hazard");
+    }
+}
+
+pub(super) fn wants_same_list_cut(dst: usize, len: usize) -> bool {
+    same_list_enabled() && SAME_LIST_KEYS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(dst, len))
+}
+
+pub(super) fn note_same_list_cut(done: bool) {
+    SAME_LIST_CUTS[if done { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+}
+
 /// Why [`plan`] refuses for [`place`].
 const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads, or reads or writes what it writes";
 
@@ -485,7 +564,14 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
     let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    if place(reader)? >= cut {
+        Some(cut)
+    } else {
+        // A split cannot move a step past a copy in the same host list.
+        // Keep the original wait; count it separately from split failures.
+        PLACED_SPLITS[2].fetch_add(1, Ordering::Relaxed);
+        None
+    }
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -615,6 +701,13 @@ static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 /// bytes, and submissions that waited instead, refused by a check.
 static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+// Successful submission splits, rejected splits, same-list conflicts.
+static PLACED_SPLITS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(super) fn note_split(success: bool) {
+    PLACED_SPLITS[usize::from(!success)].fetch_add(1, Ordering::Relaxed);
+}
+
 /// What [`Host::card_steps`] took off a submission: the list that does it,
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
@@ -689,7 +782,14 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let mut behind = None;
+        let chosen = match plan(&does, stage(), placed_order(), &mut behind) {
+            Err(BEHIND_PLACED) => {
+                if let Some(pair) = behind { learn_same_list(&does, &steps, pair); }
+                return Err(BEHIND_PLACED);
+            }
+            other => other?,
+        };
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -904,6 +1004,24 @@ pub(super) fn log(frames: f64) {
         return;
     }
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if same_list_enabled() {
+        let [learned, cuts, skipped] = SAME_LIST_CUTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        let keys = SAME_LIST_KEYS.lock().unwrap_or_else(|e| e.into_inner()).len();
+        tracing::info!(learned, cuts, skipped, keys, frames, "UMBRA same-list cut stats");
+    }
+    super::place::log_constants(frames);
+    let [split_ok, split_rejected, same_list] =
+        PLACED_SPLITS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if placed_order() || split_ok != 0 || split_rejected != 0 || same_list != 0 {
+        tracing::info!(
+            enabled = placed_order(),
+            split_ok,
+            split_rejected,
+            same_list,
+            frames,
+            "UMBRA placed order split stats"
+        );
+    }
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
          copies, {:.1} KB; {:.2} submissions refused and waited",
@@ -1039,6 +1157,40 @@ mod tests {
         assert_eq!(behind(&[placed, copy(3000, 5000, 8, true)]), Some((0, 1)));
         assert_eq!(behind(&[copy(2060, 5000, 8, true), placed]), None);
         assert_eq!(behind(&[placed, copy(2060, 5000, 8, true)]), Some((0, 1)));
+    }
+
+    #[test]
+    fn same_list_learning_requires_a_real_forward_dependency() {
+        let does = [Does::Placed { dst: 0x2000, src: 0x3000, len: 0xd0 }, fill(0x2000, 0xd0, true)];
+        assert_eq!(same_list_key(&does, &[(1, 4), (1, 8)], (0, 1)), Some((0x2000, 0xd0)));
+        assert_eq!(same_list_key(&does, &[(1, 4), (2, 8)], (0, 1)), None);
+        assert_eq!(same_list_key(&does, &[(1, 4), (1, 2)], (0, 1)), None);
+        assert_eq!(same_list_key(&does, &[(1, 4), (1, 4)], (0, 1)), None);
+    }
+
+    #[test]
+    fn placed_constants_learn_exact_same_recording_fills_only() {
+        let p = Does::Placed { dst: 0x2000, src: 0x3000, len: 208 };
+        let steps = [(1, 4), (1, 8)];
+        assert_eq!(exact_constant_key(&[p, fill(0x2000, 208, true)], &steps, (0, 1)), Some((0x2000, 208)));
+        assert_eq!(exact_constant_key(&[p, fill(0x2000, 204, true)], &steps, (0, 1)), None);
+        assert_eq!(exact_constant_key(&[p, fill(0x2004, 208, true)], &steps, (0, 1)), None);
+        assert_eq!(exact_constant_key(&[p, fill(0x2000, 208, false)], &steps, (0, 1)), None);
+        assert_eq!(exact_constant_key(&[p, fill(0x2000, 208, true)], &[(1, 4), (2, 8)], (0, 1)), None);
+        assert_eq!(exact_constant_key(&[p, copy(0x5000, 0x2000, 208, true)], &steps, (0, 1)), None);
+    }
+
+    #[test]
+    fn placed_order_208_byte_fill_preserves_dependencies() {
+        let placed = Does::Placed { dst: 0x2000, src: 0x3000, len: 0xd0 };
+        let read = fill(0x2000, 0xd0, true);
+        // A later copy does not affect a fill in front of it.
+        assert_eq!(plan(&[read, placed], 2, false, &mut None), Err(BEHIND_PLACED));
+        assert_eq!(plan(&[read, placed], 2, true, &mut None), Ok(vec![(0, 0)]));
+        // A fill behind the copy still requires a split or the original wait.
+        let mut behind = None;
+        assert_eq!(plan(&[placed, read], 2, true, &mut behind), Err(BEHIND_PLACED));
+        assert_eq!(behind, Some((0, 1)));
     }
 
     /// Whatever the steps, done level by level (in a level every read

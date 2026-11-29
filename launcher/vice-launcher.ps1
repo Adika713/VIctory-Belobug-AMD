@@ -10,13 +10,19 @@ $RepoRoot = Split-Path -Parent $Root
 $DriveRoot = [System.IO.Path]::GetPathRoot($RepoRoot)
 $Documents = [Environment]::GetFolderPath('MyDocuments')
 $ConfigPath = Join-Path $Root 'launcher-config.json'
-$LogDir = Join-Path $RepoRoot '_agent_reports\logs'
+$LogDir = Join-Path $Root 'logs'
 
 $DefaultRuntime = Join-Path $RepoRoot '_agent_tmp\target-belobug-rx9070xt-diag\debug\victory.exe'
 $DefaultGame = Join-Path $DriveRoot 'retailgame\game_scarlett_master.exe'
 $DataDir = Join-Path $DriveRoot 'victory-data-retail'
 $CacheDir = Join-Path $DriveRoot 'victory-cache-retail'
 $SaveTarget = Join-Path $DataDir '7952987A\saves\0009000000000001\00000000-0000-0000-0000-00007952987a'
+
+$UmbraRepoPage = 'https://github.com/Alazuriel/UMBRA/tree/blackshift'
+$UmbraRepoUrl = 'https://github.com/Alazuriel/UMBRA.git'
+$UmbraBranch = 'blackshift'
+$UmbraDir = Join-Path $DriveRoot 'UMBRA-blackshift'
+$UmbraExe = Join-Path $UmbraDir 'target\diag\victory.exe'
 
 $SaveSources = @{
     'CHAPTER 1 - Boat Scene'      = Join-Path $Documents 'CHAPTER 1 - Boat Scene\SARC0000~f3a9b4e1a0576c96'
@@ -88,6 +94,7 @@ function Get-LaunchEnvironment {
         VICTORY_DISPLAY_MODE     = $Resolution
         VICTORY_WINDOW_BUDGET_MB = '64'
         VICTORY_RAY_TRACING      = $(if ($RayTracing -eq 'Yes') { '1' } else { '0' })
+        VICTORY_LOG              = 'info'
     }
 
     if ($TargetFps -ne 'Off') {
@@ -111,6 +118,11 @@ function Get-LaunchEnvironment {
     switch ($Profile) {
         'Shader Boost' {
             $envMap['VICTORY_PIPELINE_WORKERS'] = '16'
+        }
+        'AMD Tuned' {
+            $envMap['VICTORY_PIPELINE_WORKERS'] = '16'
+            $envMap['VICTORY_TEXTURE_MAX'] = '192'
+            $envMap['VICTORY_WINDOW_BUDGET_MB'] = '96'
         }
         'Texture Boost' {
             $envMap['VICTORY_TEXTURE_LOOK_MS'] = '1000'
@@ -136,7 +148,7 @@ function Get-ForkLabel {
 
 function Get-ForkPaths {
     $found = @()
-    $roots = @($RepoRoot, $Documents)
+    $roots = @($RepoRoot, $Documents, $UmbraDir)
     foreach ($root in $roots) {
         if (-not (Test-Path -LiteralPath $root)) { continue }
         $found += Get-ChildItem -LiteralPath $root -Recurse -Depth 6 -Filter victory.exe -File -ErrorAction SilentlyContinue |
@@ -394,6 +406,12 @@ $xaml = @'
                                 <ComboBox x:Name="ForkBox" Grid.Column="0" Style="{StaticResource NeonCombo}"/>
                                 <Button x:Name="BrowseFork" Grid.Column="1" Margin="8,0,0,0" Height="38" Content="CUSTOM"/>
                             </Grid>
+                            <StackPanel Orientation="Horizontal" Margin="0,-6,0,13">
+                                <Button x:Name="UmbraButton" Height="30" Padding="12,0" Content="GET UMBRA / BLACKSHIFT"
+                                        ToolTip="Clone and build Alazuriel/UMBRA branch blackshift, then select it."/>
+                                <Button x:Name="UmbraRepoButton" Height="30" Margin="8,0,0,0" Padding="12,0"
+                                        Content="OPEN REPO" ToolTip="Open the UMBRA blackshift page in your browser."/>
+                            </StackPanel>
 
                             <TextBlock Text="SAVE SLOT" FontSize="11" Foreground="{StaticResource Muted}" Margin="0,0,0,5"/>
                             <ComboBox x:Name="SaveBox" Margin="0,0,0,13" Style="{StaticResource NeonCombo}" SelectedIndex="0">
@@ -446,6 +464,7 @@ $xaml = @'
                                     <ComboBox x:Name="ProfileBox" Style="{StaticResource NeonCombo}" SelectedIndex="0">
                                         <ComboBoxItem Content="Balanced"/>
                                         <ComboBoxItem Content="Shader Boost"/>
+                                        <ComboBoxItem Content="AMD Tuned"/>
                                         <ComboBoxItem Content="Texture Boost"/>
                                         <ComboBoxItem Content="Diagnostics"/>
                                     </ComboBox>
@@ -576,7 +595,8 @@ $xmlReader = [System.Xml.XmlReader]::Create([System.IO.StringReader]::new($xaml)
 $window = [System.Windows.Markup.XamlReader]::Load($xmlReader)
 
 $names = @(
-    'RootWindow', 'HeaderBar', 'MinButton', 'CloseButton', 'ForkBox', 'BrowseFork', 'GamePath',
+    'RootWindow', 'HeaderBar', 'MinButton', 'CloseButton', 'ForkBox', 'BrowseFork', 'UmbraButton',
+    'UmbraRepoButton', 'GamePath',
     'BrowseGame', 'SaveBox', 'ConsoleBox', 'ResolutionBox', 'SessionBox', 'ProfileBox',
     'TargetFpsBox', 'PriorityBox', 'RayTracingBox', 'FramegenBox', 'PreloadCheck',
     'ProfileSummary', 'PathStatus', 'StatusLog', 'LaunchButton', 'OpenLogsButton', 'ClockText'
@@ -609,6 +629,71 @@ function Add-ForkItem {
     $item.Tag = $Path
     $item.ToolTip = $Path
     [void]$ui.ForkBox.Items.Add($item)
+}
+
+function Start-UmbraInstall {
+    if ($script:InstallJob -and $script:InstallJob.State -eq 'Running') {
+        Write-Status 'UMBRA install is already running.'
+        return
+    }
+    if (Test-Path -LiteralPath $UmbraExe -PathType Leaf) {
+        Add-ForkItem -Path $UmbraExe
+        for ($i = 0; $i -lt $ui.ForkBox.Items.Count; $i++) {
+            if ($ui.ForkBox.Items[$i].Tag -eq $UmbraExe) { $ui.ForkBox.SelectedIndex = $i; break }
+        }
+        Write-Status "UMBRA blackshift build already exists and is selected: $UmbraExe"
+        return
+    }
+
+    $gitExe = (Get-Command git -ErrorAction SilentlyContinue).Source
+    $cargoExe = (Get-Command cargo -ErrorAction SilentlyContinue).Source
+    if (-not $gitExe -or -not $cargoExe) {
+        Write-Status 'UMBRA install needs both git and cargo on PATH.'
+        return
+    }
+
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $logPath = Join-Path $LogDir "umbra-install-$stamp.log"
+    $script:InstallLogPath = $logPath
+    Add-Content -LiteralPath $logPath -Value ("[{0}] UMBRA blackshift install" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'))
+
+    $script:InstallJob = Start-Job -ScriptBlock {
+        param($GitExe, $CargoExe, $RepoUrl, $Branch, $Dir, $ExpectedExe, $LogPath)
+
+        function Write-InstallLog {
+            param($Message)
+            Add-Content -LiteralPath $LogPath -Value ("[{0}] {1}" -f (Get-Date -Format 'HH:mm:ss'), $Message)
+        }
+
+        try {
+            if (-not (Test-Path -LiteralPath $Dir)) {
+                Write-InstallLog "Cloning $RepoUrl ($Branch) into $Dir"
+                & $GitExe clone --branch $Branch --single-branch $RepoUrl $Dir 2>&1 | ForEach-Object { Write-InstallLog $_.ToString() }
+                if ($LASTEXITCODE -ne 0) { throw "git clone failed with exit code $LASTEXITCODE" }
+            } else {
+                Write-InstallLog "Source directory already exists: $Dir"
+            }
+
+            Write-InstallLog 'Building diagnostics runtime with cargo.'
+            Push-Location $Dir
+            try {
+                & $CargoExe build --locked --profile diag -p victory --features diagnostics 2>&1 | ForEach-Object { Write-InstallLog $_.ToString() }
+                if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+            } finally {
+                Pop-Location
+            }
+
+            if (-not (Test-Path -LiteralPath $ExpectedExe -PathType Leaf)) {
+                throw "Build finished but $ExpectedExe was not found"
+            }
+            Write-InstallLog "UMBRA ready: $ExpectedExe"
+        } catch {
+            Write-InstallLog "UMBRA INSTALL FAILED: $($_.Exception.Message)"
+        }
+    } -ArgumentList $gitExe, $cargoExe, $UmbraRepoUrl, $UmbraBranch, $UmbraDir, $UmbraExe, $logPath
+
+    Write-Status "UMBRA blackshift install started in the background. Log: $logPath"
 }
 
 foreach ($path in (Get-ForkPaths)) { Add-ForkItem -Path $path }
@@ -650,6 +735,105 @@ function Get-SelectedRuntime {
     return [string]$ui.ForkBox.SelectedItem.Tag
 }
 
+$script:LogWriter = $null
+$script:LogPath = $null
+$script:OutputSubscription = $null
+$script:ErrorSubscription = $null
+$script:InstallJob = $null
+$script:InstallLogPath = $null
+
+function New-SessionLog {
+    param([string]$Label)
+
+    if ($script:LogWriter) { Close-SessionLog }
+    New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $path = Join-Path $LogDir ("$Label-$stamp.log")
+    $writer = [System.IO.StreamWriter]::new($path, $false)
+    $script:LogWriter = [System.IO.TextWriter]::Synchronized($writer)
+    $script:LogPath = $path
+    return $path
+}
+
+function Write-Log {
+    param([string]$Message)
+    if (-not $script:LogWriter) { return }
+    try {
+        $script:LogWriter.WriteLine($Message)
+        $script:LogWriter.Flush()
+    } catch { }
+}
+
+function Close-SessionLog {
+    foreach ($sub in @($script:OutputSubscription, $script:ErrorSubscription)) {
+        if ($sub) { Unregister-Event -SubscriptionId $sub.Id -ErrorAction SilentlyContinue }
+    }
+    $script:OutputSubscription = $null
+    $script:ErrorSubscription = $null
+    if ($script:LogWriter) {
+        try {
+            $script:LogWriter.Flush()
+            $script:LogWriter.Dispose()
+        } catch { }
+        $script:LogWriter = $null
+    }
+}
+
+function Start-LoggedProcess {
+    param(
+        [string]$FilePath,
+        [string]$Arguments,
+        [string]$WorkingDirectory,
+        [hashtable]$Environment,
+        [string]$Label,
+        [string]$Description
+    )
+
+    $logPath = New-SessionLog -Label $Label
+    Write-Log ("[{0}] {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Description)
+    Write-Log "Runtime: $FilePath"
+    Write-Log "Arguments: $Arguments"
+    Write-Log "WorkingDirectory: $WorkingDirectory"
+    Write-Log "PowerShell: $($PSVersionTable.PSVersion)"
+    Write-Log "OS: $([Environment]::OSVersion.VersionString)"
+    foreach ($key in ($Environment.Keys | Sort-Object)) {
+        Write-Log ("ENV {0}={1}" -f $key, $Environment[$key])
+    }
+
+    $psi = [System.Diagnostics.ProcessStartInfo]::new()
+    $psi.FileName = $FilePath
+    $psi.WorkingDirectory = $WorkingDirectory
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    foreach ($key in $Environment.Keys) { $psi.EnvironmentVariables[$key] = [string]$Environment[$key] }
+    $psi.Arguments = $Arguments
+
+    $process = [System.Diagnostics.Process]::Start($psi)
+    $writer = $script:LogWriter
+    $script:OutputSubscription = Register-ObjectEvent -InputObject $process -EventName OutputDataReceived -MessageData $writer -Action {
+        if ($null -ne $EventArgs.Data) {
+            try {
+                $Event.MessageData.WriteLine($EventArgs.Data)
+                $Event.MessageData.Flush()
+            } catch { }
+        }
+    }
+    $script:ErrorSubscription = Register-ObjectEvent -InputObject $process -EventName ErrorDataReceived -MessageData $writer -Action {
+        if ($null -ne $EventArgs.Data) {
+            try {
+                $Event.MessageData.WriteLine('ERR ' + $EventArgs.Data)
+                $Event.MessageData.Flush()
+            } catch { }
+        }
+    }
+    $process.BeginOutputReadLine()
+    $process.BeginErrorReadLine()
+    Write-Log "Started PID $($process.Id)"
+
+    return [pscustomobject]@{ Process = $process; LogPath = $logPath }
+}
+
 function Update-PathStatus {
     $runtimeOk = Test-Path -LiteralPath (Get-SelectedRuntime) -PathType Leaf
     $gameOk = Test-Path -LiteralPath $ui.GamePath.Text -PathType Leaf
@@ -670,6 +854,7 @@ function Update-ProfileSummary {
     $priority = Get-ComboValue $ui.PriorityBox
     switch ($profile) {
         'Shader Boost' { $text = 'Shader Boost: opt-in 16 pipeline workers.' }
+        'AMD Tuned' { $text = 'AMD Tuned: 16 workers, texture 192, window budget 96 MB (validated opt-in).' }
         'Texture Boost' { $text = 'Texture Boost: checks texture memory more often (experimental).' }
         'Diagnostics' { $text = 'Diagnostics: fuller D3D12 debug and 1-second memory logging.' }
         default { $text = 'Balanced: controlled baseline settings.' }
@@ -732,17 +917,21 @@ function Apply-SaveSelection {
 
 function Invoke-Preload {
     param([string]$Runtime, [hashtable]$Environment)
-    $old = $env:VICTORY_CACHE_DIR
-    $env:VICTORY_CACHE_DIR = [string]$Environment['VICTORY_CACHE_DIR']
+
     try {
         Write-Status 'Preloading pipelines with: warm --used (this can take a while).'
-        $preload = Start-Process -FilePath $Runtime -ArgumentList @('warm', '--used') -Wait -PassThru -WindowStyle Hidden
-        Write-Status "Preload finished with exit code $($preload.ExitCode)."
+        $result = Start-LoggedProcess -FilePath $Runtime -Arguments 'warm --used' `
+            -WorkingDirectory (Split-Path -Parent $Runtime) -Environment $Environment `
+            -Label 'warm' -Description 'Preload: warm --used'
+        [void]$result.Process.WaitForExit()
+        $exitCode = $result.Process.ExitCode
+        Write-Log "Preload exited with code $exitCode"
+        Write-Status "Preload finished with exit code $exitCode. Log: $($result.LogPath)"
     } catch {
         Write-Status "PRELOAD FAILED: $($_.Exception.Message)"
+        Write-Log "PRELOAD FAILED: $($_.Exception.Message)"
     } finally {
-        if ($null -eq $old) { Remove-Item Env:VICTORY_CACHE_DIR -ErrorAction SilentlyContinue }
-        else { $env:VICTORY_CACHE_DIR = $old }
+        Close-SessionLog
     }
 }
 
@@ -764,6 +953,9 @@ $ui.BrowseFork.Add_Click({
         Write-Status "Custom fork set: $selected"
     }
 })
+
+$ui.UmbraButton.Add_Click({ Start-UmbraInstall })
+$ui.UmbraRepoButton.Add_Click({ Start-Process $UmbraRepoPage })
 
 $ui.BrowseGame.Add_Click({
     $selected = Select-Exe -InitialPath $ui.GamePath.Text
@@ -804,26 +996,33 @@ $ui.LaunchButton.Add_Click({
         -Resolution $resolution -SaveSlot $saveSlot -TargetFps $targetFps -Framegen $framegen `
         -RayTracing $rayTracing -Priority $priority -SessionLength $sessionLength -Preload $preload
 
+    if ($script:Session -and -not $script:Session.Process.HasExited) {
+        Write-Status 'LAUNCH BLOCKED: a session is already running.'
+        return
+    }
+
     if ($preload) { Invoke-Preload -Runtime $runtime -Environment $environment }
 
-    $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $runtime
-    $psi.WorkingDirectory = Split-Path -Parent $runtime
-    $psi.UseShellExecute = $false
-    foreach ($key in $environment.Keys) { $psi.EnvironmentVariables[$key] = [string]$environment[$key] }
-    $psi.Arguments = (@('run', '--console', $consoleMode, ('"' + $game + '"'), '--execute') -join ' ')
+    $arguments = (@('run', '--console', $consoleMode, ('"' + $game + '"'), '--execute') -join ' ')
 
     try {
-        $process = [System.Diagnostics.Process]::Start($psi)
+        $result = Start-LoggedProcess -FilePath $runtime -Arguments $arguments `
+            -WorkingDirectory (Split-Path -Parent $runtime) -Environment $environment `
+            -Label 'run' -Description "Session: $profile / $consoleMode / $resolution / $sessionLength"
         $script:Session = @{
-            Process  = $process
+            Process  = $result.Process
+            LogPath  = $result.LogPath
             Deadline = if ($sessionLength -eq 'Unlimited') { $null } else { (Get-Date).AddMinutes([double]($sessionLength -replace '[^0-9]', '')) }
             Length   = $sessionLength
         }
-        Write-Status "Launched $profile / $consoleMode / $resolution / $sessionLength (PID $($process.Id))."
+        Write-Log "Target FPS: $targetFps | RT: $rayTracing | Framegen: $framegen (preference only) | Priority: $priority"
+        Write-Status "Launched $profile / $consoleMode / $resolution / $sessionLength (PID $($result.Process.Id))."
+        Write-Status "Log: $($result.LogPath)"
         Write-Status "Target FPS: $targetFps | RT: $rayTracing | Framegen: $framegen (preference only) | Priority: $priority"
     } catch {
         Write-Status "LAUNCH FAILED: $($_.Exception.Message)"
+        Write-Log "LAUNCH FAILED: $($_.Exception.Message)"
+        Close-SessionLog
     }
 })
 
@@ -832,27 +1031,67 @@ Update-PathStatus
 Write-Status 'NEON COAST runtime console ready.'
 Write-Status 'No game process is started until LAUNCH SESSION is pressed.'
 Write-Status 'Recommended run length: 5 min for comparisons, 10 min for normal validation.'
+Write-Status "Logs are saved in: $LogDir"
 
 $script:Session = $null
 $script:timer = [System.Windows.Threading.DispatcherTimer]::new()
 $script:timer.Interval = [TimeSpan]::FromSeconds(1)
 $script:timer.Add_Tick({
     $ui.ClockText.Text = Get-Date -Format 'yyyy-MM-dd  HH:mm:ss'
-    if ($script:Session -and $script:Session.Deadline -and (Get-Date) -ge $script:Session.Deadline) {
-        $p = $script:Session.Process
-        if ($p -and -not $p.HasExited) {
-            Write-Status "Session length reached ($($script:Session.Length)); stopping PID $($p.Id)."
+
+    if ($script:InstallJob -and $script:InstallJob.State -ne 'Running') {
+        [void](Receive-Job $script:InstallJob -ErrorAction SilentlyContinue)
+        Remove-Job $script:InstallJob -Force -ErrorAction SilentlyContinue
+        $script:InstallJob = $null
+        if (Test-Path -LiteralPath $UmbraExe -PathType Leaf) {
+            Add-ForkItem -Path $UmbraExe
+            for ($i = 0; $i -lt $ui.ForkBox.Items.Count; $i++) {
+                if ($ui.ForkBox.Items[$i].Tag -eq $UmbraExe) { $ui.ForkBox.SelectedIndex = $i; break }
+            }
+            Write-Status "UMBRA blackshift is ready and selected: $UmbraExe"
+        } else {
+            Write-Status "UMBRA install failed. See log: $($script:InstallLogPath)"
+        }
+    }
+
+    if (-not $script:Session) { return }
+
+    $session = $script:Session
+    $p = $session.Process
+    try {
+        if ($p.HasExited) {
+            Write-Log ("[{0}] Session exited with code {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $p.ExitCode)
+            Write-Status "Session exited (code $($p.ExitCode)). Log: $($session.LogPath)"
+            Close-SessionLog
+            $script:Session = $null
+        } elseif ($session.Deadline -and (Get-Date) -ge $session.Deadline) {
+            Write-Status "Session length reached ($($session.Length)); stopping PID $($p.Id)."
+            Write-Log "Session length reached ($($session.Length)); stopping PID $($p.Id)."
             try {
                 [void]$p.CloseMainWindow()
                 if (-not $p.WaitForExit(5000)) { $p.Kill() }
+                Start-Sleep -Milliseconds 200
             } catch {
                 Write-Status "Auto-stop warning: $($_.Exception.Message)"
+                Write-Log "Auto-stop warning: $($_.Exception.Message)"
             }
+            Close-SessionLog
+            $script:Session = $null
         }
-        $script:Session = $null
+    } catch {
+        Write-Status "Session monitor warning: $($_.Exception.Message)"
     }
 })
 $script:timer.Start()
 
-$window.Add_Closed({ $script:timer.Stop() })
+$window.Add_Closed({
+    $script:timer.Stop()
+    if ($script:Session) {
+        try {
+            if (-not $script:Session.Process.HasExited) { $script:Session.Process.Kill() }
+        } catch { }
+        Close-SessionLog
+        $script:Session = $null
+    }
+})
 $null = $window.ShowDialog()

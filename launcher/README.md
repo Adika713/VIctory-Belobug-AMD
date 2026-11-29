@@ -61,10 +61,30 @@ Drive profiles are reversible environment presets:
 |---|---|
 | Balanced | Controlled baseline environment, no extra experimental flags. |
 | Shader Boost | Adds `VICTORY_PIPELINE_WORKERS=16`. |
+| AMD Tuned | Adds `VICTORY_PIPELINE_WORKERS=16`, `VICTORY_TEXTURE_MAX=192`, and `VICTORY_WINDOW_BUDGET_MB=96`. Best visually in the 2026-11-29 UMBRA A/B set; still opt-in and not an FPS guarantee. |
 | Texture Boost | Adds `VICTORY_TEXTURE_LOOK_MS=1000`. |
 | Diagnostics | Fuller D3D12 debug logging and 1-second memory logging. |
 
 The launcher does not edit runtime binaries, game files, the pagefile, or your save sources. It only copies selected saves into the configured runtime data directory after confirmation.
+
+## Known repos
+
+The launcher can fetch one extra runtime directly:
+
+- **UMBRA / blackshift** — `https://github.com/Alazuriel/UMBRA/tree/blackshift`
+
+Click **GET UMBRA / BLACKSHIFT** to clone that branch into a sibling folder named `UMBRA-blackshift`, build the diagnostics runtime with `cargo build --locked --profile diag -p victory --features diagnostics`, and add the resulting `target\diag\victory.exe` to the fork dropdown. Requires `git`, `cargo`, and the MSVC build tools. The clone/build runs in the background and writes `launcher/logs/umbra-install-YYYYMMDD-HHMMSS.log`.
+
+Click **OPEN REPO** to open the UMBRA blackshift page in a browser without changing anything.
+
+## What to send after a test
+
+After a run, click **OPEN LOG FOLDER** and send the newest:
+
+- `run-YYYYMMDD-HHMMSS.log` — the main test log. It contains the launch settings plus the runtime's stdout/stderr.
+- `warm-YYYYMMDD-HHMMSS.log` — only if you used the Preload option.
+
+Please do not send game executables, save files, dumps, or the entire cache. The `.log` file is enough to diagnose most startup and rendering failures.
 
 ## Persisted settings
 

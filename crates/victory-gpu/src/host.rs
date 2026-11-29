@@ -4570,24 +4570,35 @@ impl Host {
         list
     }
 
-    /// An allocator and a closed list for a prelude.
+    /// An allocator and a closed list for a prelude. On OOM, sweeps
+    /// recyclable prelude/list memory and retries once before returning None.
     fn make_prelude(&self) -> Option<Prelude> {
-        // SAFETY: plain object creation.
-        let made: windows::core::Result<Prelude> = unsafe {
-            (|| {
+        fn try_make(device: &ID3D12Device) -> windows::core::Result<Prelude> {
+            // SAFETY: plain object creation.
+            unsafe {
                 let allocator: ID3D12CommandAllocator =
-                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
                 let list: ID3D12GraphicsCommandList =
-                    self.device
-                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
                 list.Close()?;
                 Ok((allocator, list))
-            })()
-        };
+            }
+        }
+        let mut made = try_make(&self.device);
+        if let Err(e) = &made {
+            crate::residency::allocation_error(e);
+            // One reclaim pass under memory pressure before giving up: these
+            // allocations are small but fatal to the submission path.
+            sweep_recycled_preludes(true);
+            crate::list::reclaim_idle_indirect_memory(true);
+            crate::pool::room(self.video_memory());
+            made = try_make(&self.device);
+        }
         LISTS[1].fetch_add(1, Ordering::Relaxed);
         match made {
             Ok(prelude) => Some(prelude),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, "no host list for a prelude");
                 None
             }
@@ -7446,7 +7457,11 @@ impl HostList {
             .get_or_init(|| take_recycled_prelude().or_else(|| host().and_then(|h| h.make_prelude())))
             .as_ref()
         else {
-            fail(format_args!("no host list for a state prelude"));
+            // A missing prelude is better than aborting the process: the
+            // submission still runs, and texture/state transitions may be
+            // imperfect for this frame.
+            tracing::warn!("no host list for a state prelude; continuing without it");
+            return None;
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
@@ -10932,6 +10947,7 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                crate::residency::allocation_error(&e);
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }

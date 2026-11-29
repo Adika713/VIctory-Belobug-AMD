@@ -6,6 +6,7 @@
 //! emitter cannot express is `Missing` with a reason, and only fails the
 //! program when something with an effect (an export, a branch) needs it.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::UserData;
@@ -492,6 +493,9 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    /// Values an instruction or phi reads other than as a resource operand,
+    /// made on first use ([`Self::read_as_data`]).
+    data_reads: OnceCell<HashSet<Value>>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -1302,6 +1306,7 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            data_reads: OnceCell::new(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: x.io.interps.iter().map(|(s, i)| (*s, i)).collect(),
             handles: HashMap::new(),
@@ -6432,15 +6437,22 @@ impl<'a> Lower<'a> {
     /// Whether an instruction or phi reads `v` other than as a resource
     /// operand of a memory instruction (which takes the descriptor whole).
     fn read_as_data(&self, v: Value) -> bool {
-        self.x.p.blocks.iter().any(|b| {
-            b.phis.iter().any(|p| p.args.contains(&v))
-                || b.insts.iter().any(|i| {
-                    !matches!(
+        let reads = self.data_reads.get_or_init(|| {
+            let mut read = HashSet::new();
+            for b in &self.x.p.blocks {
+                read.extend(b.phis.iter().flat_map(|p| p.args.iter().copied()));
+                for i in &b.insts {
+                    if !matches!(
                         i.fields,
                         Fields::Image { .. } | Fields::Buffer { .. } | Fields::Smem { .. }
-                    ) && i.reads.iter().any(|r| r.1 == v)
-                })
-        })
+                    ) {
+                        read.extend(i.reads.iter().map(|r| r.1));
+                    }
+                }
+            }
+            read
+        });
+        reads.contains(&v)
     }
 
     /// `s_load_dword*` from the program's constant table.

@@ -119,6 +119,11 @@ function Get-LaunchEnvironment {
         'Shader Boost' {
             $envMap['VICTORY_PIPELINE_WORKERS'] = '16'
         }
+        'AMD Tuned' {
+            $envMap['VICTORY_PIPELINE_WORKERS'] = '16'
+            $envMap['VICTORY_TEXTURE_MAX'] = '192'
+            $envMap['VICTORY_WINDOW_BUDGET_MB'] = '96'
+        }
         'Texture Boost' {
             $envMap['VICTORY_TEXTURE_LOOK_MS'] = '1000'
         }
@@ -459,6 +464,7 @@ $xaml = @'
                                     <ComboBox x:Name="ProfileBox" Style="{StaticResource NeonCombo}" SelectedIndex="0">
                                         <ComboBoxItem Content="Balanced"/>
                                         <ComboBoxItem Content="Shader Boost"/>
+                                        <ComboBoxItem Content="AMD Tuned"/>
                                         <ComboBoxItem Content="Texture Boost"/>
                                         <ComboBoxItem Content="Diagnostics"/>
                                     </ComboBox>
@@ -848,6 +854,7 @@ function Update-ProfileSummary {
     $priority = Get-ComboValue $ui.PriorityBox
     switch ($profile) {
         'Shader Boost' { $text = 'Shader Boost: opt-in 16 pipeline workers.' }
+        'AMD Tuned' { $text = 'AMD Tuned: 16 workers, texture 192, window budget 96 MB (validated opt-in).' }
         'Texture Boost' { $text = 'Texture Boost: checks texture memory more often (experimental).' }
         'Diagnostics' { $text = 'Diagnostics: fuller D3D12 debug and 1-second memory logging.' }
         default { $text = 'Balanced: controlled baseline settings.' }

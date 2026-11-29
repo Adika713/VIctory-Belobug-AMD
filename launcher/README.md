@@ -61,6 +61,7 @@ Drive profiles are reversible environment presets:
 |---|---|
 | Balanced | Controlled baseline environment, no extra experimental flags. |
 | Shader Boost | Adds `VICTORY_PIPELINE_WORKERS=16`. |
+| AMD Tuned | Adds `VICTORY_PIPELINE_WORKERS=16`, `VICTORY_TEXTURE_MAX=192`, and `VICTORY_WINDOW_BUDGET_MB=96`. Best visually in the 2026-11-29 UMBRA A/B set; still opt-in and not an FPS guarantee. |
 | Texture Boost | Adds `VICTORY_TEXTURE_LOOK_MS=1000`. |
 | Diagnostics | Fuller D3D12 debug logging and 1-second memory logging. |
 

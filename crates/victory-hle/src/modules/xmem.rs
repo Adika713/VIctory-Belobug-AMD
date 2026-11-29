@@ -388,6 +388,10 @@ struct Physical {
     reservations: Vec<(usize, usize)>,
     /// Of them, those shown whole by one view: start, length, the section.
     whole: Vec<(usize, usize, Arc<Section>)>,
+    /// Reservations that were whole but have been split by an unmap. A
+    /// placeholder that was joined once must not be joined again: the title
+    /// can still expect the pieces it split itself.
+    whole_broken: std::collections::HashSet<usize>,
     /// Pages with a place in such a view.
     bound: std::collections::HashSet<usize>,
 }
@@ -682,6 +686,10 @@ pub extern "system" fn XMemMapPhysicalPages(
 
 /// Reservations this long at most are shown whole.
 const WHOLE: usize = 1 << 30;
+/// Only reservations at least this long are shown whole. Small ones are
+/// mapped page by page, where unmapping a page must leave a placeholder the
+/// title can split and release itself.
+const MIN_WHOLE: usize = 64 * MIB;
 
 /// The host GPU uses a run of title memory in place only where one view
 /// shows all of it, and Grand Theft Auto VI maps its 185 MB GPU heap from
@@ -716,9 +724,18 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
                 tracing::debug!(at = format_args!("{at:#x}"), len, section = first.section.1, views = ?physical.views.range(..at + len).next_back().map(|(v, (n, _))| (*v, *n)), "whole?");
             }
             if len > WHOLE
+                || len < MIN_WHOLE
+                || physical.whole_broken.contains(&at)
                 || len != first.section.1
-                || physical.views.range(..at + len).next_back().is_some_and(|(v, (n, _))| v + n > at)
-                || physical.whole.iter().any(|w| Arc::ptr_eq(&w.2, &first.section))
+                || physical
+                    .views
+                    .range(..at + len)
+                    .next_back()
+                    .is_some_and(|(v, (n, _))| v + n > at)
+                || physical
+                    .whole
+                    .iter()
+                    .any(|w| Arc::ptr_eq(&w.2, &first.section))
             {
                 return false;
             }
@@ -733,7 +750,11 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
             if !map_view(at, len, &all) {
                 return false;
             }
-            tracing::info!(at = format_args!("{at:#x}"), len, "a reservation of physical pages shown whole");
+            tracing::info!(
+                at = format_args!("{at:#x}"),
+                len,
+                "a reservation of physical pages shown whole"
+            );
             victory_gpu::title_memory_remapped(at, len);
             physical.views.insert(at, (len, all));
             physical.whole.push((at, len, first.section.clone()));
@@ -757,7 +778,12 @@ fn map_whole(physical: &mut Physical, base: usize, pages: &[usize]) -> bool {
         if !same || slice.index != wanted && (taken || physical.bound.contains(page)) {
             // shortcut: shown as it is; the title sees other bytes than it
             // asked for.
-            tracing::warn!(page, wanted, same, "a page mapped again in a reservation shown whole");
+            tracing::warn!(
+                page,
+                wanted,
+                same,
+                "a page mapped again in a reservation shown whole"
+            );
             continue;
         }
         if slice.index != wanted {
@@ -822,8 +848,12 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let mut physical = physical();
-    if in_whole(&physical, to, len) {
-        tracing::warn!(to = format_args!("{to:#x}"), len, "page mappings into a reservation shown whole");
+    if len != 0 && in_whole(&physical, to, len) {
+        tracing::warn!(
+            to = format_args!("{to:#x}"),
+            len,
+            "page mappings into a reservation shown whole"
+        );
         return false;
     }
     unmap(&mut physical, to, len);
@@ -938,7 +968,12 @@ fn map_view(base: usize, len: usize, slice: &Slice) -> bool {
         return false;
     }
     // The GPU side guards every view of a page together.
-    victory_gpu::title_memory_view(base, len, slice.section.0 as usize, (slice.index * PAGE) as u64);
+    victory_gpu::title_memory_view(
+        base,
+        len,
+        slice.section.0 as usize,
+        (slice.index * PAGE) as u64,
+    );
     true
 }
 
@@ -1035,10 +1070,25 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
-    if len == 0 || in_whole(physical, base, len) {
+    if len == 0 {
         return;
     }
     let end = base + len;
+    // A range shown whole is no longer whole once any part of it is
+    // unmapped: the remaining pieces become ordinary views, and the title
+    // must still be able to split and release its own placeholders.
+    let broken: Vec<usize> = physical
+        .whole
+        .iter()
+        .filter(|(at, n, _)| *at < end && base < at + n)
+        .map(|(at, _, _)| *at)
+        .collect();
+    for at in broken {
+        physical.whole_broken.insert(at);
+    }
+    physical
+        .whole
+        .retain(|(at, _, _)| !physical.whole_broken.contains(at));
     // Views do not overlap: the one holding `base`, then those starting
     // inside (the GPU's page mappings make one view per page).
     let first = physical
